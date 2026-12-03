@@ -32,7 +32,8 @@ from litegrip import (DEFAULT_ALIGN_SPEED_MM_S, DEFAULT_DQ_MAX,
 from litegrip.teleop import (MAX_FRAME_GAP_S, TORQUE_REARM_OPENNESS,
                              TORQUE_TRIP_CYCLES, TORQUE_GUARD_RELEASE,
                              clamp_to_calibrated, check_ready,
-                             openness_to_rad, rad_to_openness, travel_mm)
+                             openness_to_rad, rad_to_openness,
+                             rad_to_opening_rad, travel_mm)
 
 from fake_can import POS_CLOSED_RAD, POS_OPEN_RAD, RAD_TO_MM, make_gripper
 
@@ -200,6 +201,25 @@ class ConversionTest(unittest.TestCase):
         self.assertAlmostEqual(openness_to_rad(-5.0, cfg), openness_to_rad(0.0, cfg))
         self.assertAlmostEqual(openness_to_rad(5.0, cfg), openness_to_rad(1.0, cfg))
 
+    def test_opening_rad_has_its_zero_at_the_closed_jaw(self):
+        # The dataset column is an opening, not a motor angle: closed = 0 and
+        # open positive, so a recorded value means the same thing on either
+        # mounting.  The raw closed limit is not zero and differs per unit.
+        for reverse in (False, True):
+            g, _ = make_gripper(reverse=reverse)
+            cfg = g.config
+            self.assertAlmostEqual(rad_to_opening_rad(cfg.pos_closed_rad, cfg), 0.0)
+            self.assertAlmostEqual(
+                rad_to_opening_rad(cfg.pos_open_rad, cfg),
+                abs(POS_CLOSED_RAD - POS_OPEN_RAD), places=6)
+            # The opening in radians divided by the travel is the normalised
+            # openness the wire carries.
+            travel_rad = abs(cfg.pos_closed_rad - cfg.pos_open_rad)
+            for openness in (0.0, 0.37, 1.0):
+                q = openness_to_rad(openness, cfg)
+                self.assertAlmostEqual(
+                    rad_to_opening_rad(q, cfg) / travel_rad, openness, places=6)
+
 
 class InProcTransportTest(unittest.TestCase):
     def test_pub_sub_drain_latest(self):
@@ -290,6 +310,32 @@ class MasterLoopTest(unittest.TestCase):
         finally:
             mgr.stop()
 
+    def test_status_reports_the_leaders_own_reading_and_publish_sequence(self):
+        # The status must distinguish what the master measured from the frame
+        # values it publishes, and carry a per-frame sequence and local stamp.
+        g, fake = make_gripper(start_rad=POS_OPEN_RAD)
+        fake.motor.step = lambda *a, **k: None
+        mgr = GripperTeleop(g, InProcTeleopTransport(), "master", TOPIC,
+                            rate_hz=200.0, sleep_fn=_nop_sleep)
+        mgr.start()
+        try:
+            self.assertTrue(_wait_until(lambda: mgr.status()["frames"] > 0))
+            status = mgr.status()
+            self.assertAlmostEqual(status["meas_rad"], POS_OPEN_RAD, places=6)
+            self.assertAlmostEqual(
+                status["meas_open_rad"],
+                abs(POS_CLOSED_RAD - POS_OPEN_RAD), places=6)
+            self.assertIsNotNone(status["meas_age_ms"])
+            self.assertAlmostEqual(status["target_rad"], POS_OPEN_RAD, places=6)
+            self.assertAlmostEqual(status["target_open_rad"],
+                                   status["meas_open_rad"], places=6)
+            self.assertEqual(status["frame_seq"], status["frames"])
+            self.assertIsNotNone(status["frame_rx_s"])
+            self.assertEqual(status["error_code"], 1)
+            self.assertIs(status["enabled"], True)
+        finally:
+            mgr.stop()
+
     def test_stop_leaves_zero_gravity(self):
         g, fake = make_gripper()
         mgr = GripperTeleop(g, InProcTeleopTransport(), "master", TOPIC,
@@ -335,6 +381,41 @@ class SlaveLoopTest(unittest.TestCase):
             self.assertAlmostEqual(status["openness"], 0.25, places=4)
             self.assertAlmostEqual(status["position_mm"], 30.0, places=4)
             self.assertAlmostEqual(status["force_n"], -4.5, places=4)
+        finally:
+            mgr.stop()
+
+    def test_status_reports_the_follower_measurement_and_continuous_target(self):
+        # ``openness``/``position_mm`` above are the *leader's* frame values.
+        # A recorder needs the follower's own encoder and the continuous target
+        # the loop is commanding, plus the receive stamp and frame sequence.
+        g, fake, transport, mgr = self._slave(align=False, watchdog_s=5.0)
+        transport.pub(TOPIC, encode_frame(0.25, 30.0, -4.5, 0.0))
+        target = openness_to_rad(0.25, g.config)
+        mgr.start()
+        try:
+            self.assertTrue(_wait_until(
+                lambda: fake.frames and abs(fake.frames[-1].q - target) < 1e-9))
+            status = mgr.status()
+            travel_rad = abs(POS_CLOSED_RAD - POS_OPEN_RAD)
+            # The continuous target is the mapped opening, not the leader's
+            # diagnostic millimetres.
+            self.assertAlmostEqual(status["target_rad"], target, places=6)
+            self.assertAlmostEqual(status["target_open_rad"],
+                                   0.25 * travel_rad, places=6)
+            # The measurement is the follower's encoder position as an opening
+            # — it advances toward the target and is never the leader's 30 mm.
+            self.assertTrue(_wait_until(
+                lambda: mgr.status()["meas_open_rad"] > 0.1 * travel_rad))
+            status = mgr.status()
+            self.assertAlmostEqual(status["meas_rad"], fake.motor.pos, places=6)
+            self.assertAlmostEqual(
+                status["meas_open_rad"],
+                rad_to_opening_rad(fake.motor.pos, g.config), places=6)
+            self.assertIsNotNone(status["meas_age_ms"])
+            self.assertEqual(status["frame_seq"], status["frames"])
+            self.assertIsNotNone(status["frame_rx_s"])
+            self.assertEqual(status["error_code"], 1)
+            self.assertIs(status["enabled"], True)
         finally:
             mgr.stop()
 
