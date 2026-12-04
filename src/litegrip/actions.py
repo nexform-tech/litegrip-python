@@ -1,6 +1,6 @@
 """LiteGrip 动作层 —— open / close / grasp / calibrate / enable / disable。
 
-高层 :class:`~litegrip.Gripper` 的 ``open()`` / ``close()`` / ``grasp()`` 等
+高层 :class:`~litegrip.LiteGrip` 的 ``open()`` / ``close()`` / ``grasp()`` 等
 方法转发到这里的 :class:`GripperActions`，并把引擎的结果折成 ``bool``。单独成
 模块是为了让「怎么动」这套逻辑只写一遍：斜坡、领先上限、堵转判据、保力预算和
 松开协调都在这一个文件里。结果类型归引擎内部使用，不属于公开 API。
@@ -84,7 +84,7 @@ from .exceptions import (
 from .models import STALE_AFTER_S, CalibrationData, GripperConfig, GripperState
 
 if TYPE_CHECKING:                                    # 避免运行时循环 import
-    from .gripper import Gripper
+    from .gripper import LiteGrip
 
 log = logging.getLogger("litegrip")
 
@@ -752,10 +752,10 @@ def _toward(value: float, target: float, step: float) -> float:
     return max(value - step, target)
 
 
-def _raise_send_failure(g: "Gripper") -> None:
+def _raise_send_failure(g: "LiteGrip") -> None:
     """抛出一个带原因的异常，说明为什么内部帧下发回了 ``False``。
 
-    原因在 :attr:`Gripper.last_send_error` 里，三种情况分开报：
+    原因在 :attr:`LiteGrip.last_send_error` 里，三种情况分开报：
 
     - 没连上 / 没使能 —— 下层记的就是 ``NotInitializedError``，原样抛回去：
       它的消息说的是该补哪一步，重新包一层只会把那个结论弄丢。
@@ -777,9 +777,9 @@ class GripperActions:
     """夹爪的动作引擎：``open`` / ``close`` / ``grasp`` / ``release`` /
     ``ramp_to`` / ``calibrate`` / ``enable`` / ``disable``。
 
-    一般不直接构造，由 :class:`~litegrip.Gripper` 持有::
+    一般不直接构造，由 :class:`~litegrip.LiteGrip` 持有::
 
-        with Gripper("can0") as g:
+        with LiteGrip("can0") as g:
             g.enable()
             g.open()
             g.grasp(force_n=20.0, hold_s=3.0)
@@ -787,7 +787,7 @@ class GripperActions:
     进度回调 ``progress`` 收到 :class:`MoveProgress`，本模块自己不打印任何东西。
     """
 
-    def __init__(self, gripper: "Gripper", config: Optional[MotionConfig] = None):
+    def __init__(self, gripper: "LiteGrip", config: Optional[MotionConfig] = None):
         self._g = gripper
         self.config = config if config is not None else MotionConfig()
 
@@ -798,7 +798,7 @@ class GripperActions:
         #
         # 这把锁只保护下面这几个字段，**不碰 CAN**：``release()`` 在调用方
         # 线程里拿它，夹取线程每 5 ms 拿一次 —— 两边都只做几次赋值。
-        # 千万别把 ``_io_lock`` 也套进来（那是帧的锁，见 Gripper）。
+        # 千万别把 ``_io_lock`` 也套进来（那是帧的锁，见 LiteGrip）。
         self._release_lock = threading.Lock()
         # 「没有夹取在跑」时为 set。release() 用它判断有没有夹取可等，也用它
         # 等夹取线程把松开做完。用 Event 而不是 Condition：等待方只关心「完没
@@ -1322,7 +1322,7 @@ class GripperActions:
 
         方向不从堵转里猜（两端现象一样），沿用 :attr:`GripperConfig.close_sign`
         声明的方向，所以正装、反装都成立。结果写回配置，落盘由
-        :meth:`Gripper.calibrate` 负责。
+        :meth:`LiteGrip.calibrate` 负责。
 
         Returns:
             :class:`CalibrationData`。
@@ -1626,7 +1626,7 @@ class GripperActions:
 
         Raises:
             NotInitializedError: 夹爪没连上，或者没使能 —— 原样抛出
-                :attr:`Gripper.last_send_error` 里记的那一条，它说的是该补哪
+                :attr:`LiteGrip.last_send_error` 里记的那一条，它说的是该补哪
                 一步（``connect()`` / ``enable()``）。
             CommError: 帧没发出去，而下层给的原因是传输层失败（如
                 ``OSError``），或者什么都没给。消息里带原样的原因 —— 这一层

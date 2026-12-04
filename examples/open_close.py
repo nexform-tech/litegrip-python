@@ -20,7 +20,7 @@ _SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
-from litegrip import Gripper, LiteGripError  # noqa: E402
+from litegrip import LiteGrip, LiteGripError  # noqa: E402
 
 
 def _hex(value: str) -> int:
@@ -72,7 +72,7 @@ def main(argv=None) -> int:
         logging.basicConfig(level=logging.INFO,
                             format="%(asctime)s - %(name)s - %(levelname)s - %(message)s")
 
-    g = Gripper(channel=args.channel, can_id=args.can_id, mst_id=args.mst_id)
+    g = LiteGrip(channel=args.channel, can_id=args.can_id, mst_id=args.mst_id)
     if args.calib is not None:
         g.load_calibration(args.calib)
     if not g.config.calibrated:

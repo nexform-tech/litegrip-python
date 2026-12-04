@@ -6,9 +6,9 @@ outside Python's standard library + Linux SocketCAN.
 
 Quick start::
 
-    from litegrip import Gripper
+    from litegrip import LiteGrip
 
-    with Gripper(channel="can0", can_id=0x08) as gripper:
+    with LiteGrip(channel="can0", can_id=0x08) as gripper:
         gripper.enable()          # retries until the status frame says err == 1
         gripper.open()
         gripper.grasp(force_n=20.0, hold_s=3.0)
@@ -55,10 +55,26 @@ __version__ = _detect_version()
 # capture the records can attach their own handler to the ``litegrip`` logger.
 
 # ── High-level API ──────────────────────────────────────────────────────
-from .gripper import Gripper, default_calibration_path
+from .gripper import (
+    CALIB_TEMPLATES,
+    DEFAULT_CALIB,
+    LiteGrip,
+    default_calib_path,
+    default_calibration_path,
+    list_templates,
+)
 
-# ── Motion configuration (engine controls; results are internal) ────────
-from .actions import MotionConfig
+# ── Motion configuration and result objects ─────────────────────────────
+from .actions import (
+    EnableResult,
+    GraspResult,
+    HoldResult,
+    MotionConfig,
+    MoveProgress,
+    MoveResult,
+    ReleaseResult,
+    WriteZeroResult,
+)
 
 # ── Data models ─────────────────────────────────────────────────────────
 from .models import (
@@ -95,10 +111,22 @@ from . import can
 __all__ = [
     "__version__",
     # High-level
-    "Gripper",
+    "LiteGrip",
     "default_calibration_path",
-    # Motion configuration
+    # Deprecated calibration helpers (kept for 1.x callers)
+    "default_calib_path",
+    "list_templates",
+    "CALIB_TEMPLATES",
+    "DEFAULT_CALIB",
+    # Motion configuration and result objects
     "MotionConfig",
+    "MoveResult",
+    "GraspResult",
+    "ReleaseResult",
+    "EnableResult",
+    "WriteZeroResult",
+    "HoldResult",
+    "MoveProgress",
     # Models
     "STALE_AFTER_S",
     "GripperState",

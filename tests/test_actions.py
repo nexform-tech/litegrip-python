@@ -8,7 +8,7 @@ import unittest
 from unittest import mock
 
 import _sdkpath  # noqa: F401
-from litegrip import (CommError, CommandError, Gripper, GripperConfig,
+from litegrip import (CommError, CommandError, LiteGrip, GripperConfig,
                       GripperState, MotionConfig, UnitConversion)
 from litegrip.actions import (GraspResult, GripperActions, MoveResult,
                               ReleaseResult, clamp_to_travel,
@@ -2017,7 +2017,7 @@ class TestUncalibratedConfigRefusesMotion(unittest.TestCase):
     @staticmethod
     def fresh():
         """A fresh object still carrying the placeholder limits."""
-        g = Gripper("vcan0", can_id=0x08)
+        g = LiteGrip("vcan0", can_id=0x08)
         fake = FakeCanBus(pos=0.0)
         g._can = fake
         g._connected = True

@@ -3,12 +3,16 @@
 [English](https://github.com/nexform-tech/litegrip-python/blob/main/README.md) | [简体中文](https://github.com/nexform-tech/litegrip-python/blob/main/README.zh-CN.md)
 
 Python SDK for the **LiteGrip lightweight robotic gripper series**, and the primary public
-interface to it. One class, `Gripper`, exposes the whole device: enable/disable, open/close,
+interface to it. One class, `LiteGrip`, exposes the whole device: enable/disable, open/close,
 absolute positioning, adaptive force grasp, calibration, and calibrated feedback.
 
 You do not need to know CAN or the DM4310 protocol. Every move is one blocking method call, and
-every call verifies its own outcome before reporting success. A motion that ran but did not reach
-its goal returns `False` and logs the reason — it never claims success silently.
+every call verifies its own outcome before reporting success. Motion commands return a result
+object (`MoveResult`, `GraspResult`, `ReleaseResult`, `EnableResult`) whose `ok` attribute — and
+truthiness — say whether the motion reached its goal; a motion that ran but did not reach it has
+`ok == False`, logs the reason, and carries the measured state and failure flags. The same object
+stays available as `last_move_result` / `last_grasp_result` / `last_release_result` /
+`last_enable_result`.
 
 ## Requirements
 
@@ -42,6 +46,12 @@ PYTHONPATH=/path/to/litegrip-python/src python3 your_script.py
 The examples do this for you: each one inserts the checkout's `src/` itself, so
 `python3 examples/gripper_example.py --help` works on a bare interpreter.
 
+Installing a commit from an unreleased branch (`pip install 'litegrip-python @
+git+https://github.com/nexform-tech/litegrip-python.git@<commit>'`) reports version `0.0.0`:
+the repository never commits a version back, and semantic-release writes the real one only in
+the publish workspace. Pin the commit (or an editable checkout) for unreleased work; use a PyPI
+release when a stable version number matters.
+
 ## Bring up CAN
 
 The gripper is a CAN device. Bring the interface up at 1 Mbit/s before any SDK call, and again
@@ -61,9 +71,9 @@ is not part of the public configuration and the DM4310 frame layout is unchanged
 ## Quick start
 
 ```python
-from litegrip import Gripper
+from litegrip import LiteGrip
 
-with Gripper("can0") as gripper:          # connect() on entry, disconnect() on exit
+with LiteGrip("can0") as gripper:          # connect() on entry, disconnect() on exit
     gripper.enable()                     # retries until a status frame says err == 1
     gripper.open()                       # toward the open side, default 50 mm/s
     print(gripper.get_gripper_distance()) # mm from the closed zero
@@ -79,7 +89,8 @@ with Gripper("can0") as gripper:          # connect() on entry, disconnect() on 
 ### Constructor
 
 ```python
-Gripper(channel="can0", can_id=0x08, mst_id=0x18, motion_config=None)
+LiteGrip(channel="can0", can_id=0x08, mst_id=0x18, motion_config=None,
+         disable_on_disconnect=True, mount=None)
 ```
 
 | Parameter | Meaning |
@@ -88,6 +99,8 @@ Gripper(channel="can0", can_id=0x08, mst_id=0x18, motion_config=None)
 | `can_id` | Motor CAN ID. |
 | `mst_id` | Master/status-frame ID. There is no auto-detection; 0x10 above `can_id` is the default. |
 | `motion_config` | Optional `MotionConfig` with the move tuning (speed, frame interval, budgets, …). |
+| `disable_on_disconnect` | `True` (default) disables the motor before closing the bus; `False` leaves it enabled (1.x teleoperation behaviour). Settable later as a property. |
+| `mount` | **Deprecated** `"normal"` / `"reverse"`; loads the matching legacy calibration template. Direction is normally carried by the ordering of the calibrated limits. |
 
 The constructor **loads a calibration automatically**: `$LITEGRIP_CALIB` if set, else
 `~/.litegrip/<channel>_calibration.json` if it exists, else the bundled
@@ -95,27 +108,31 @@ The constructor **loads a calibration automatically**: `$LITEGRIP_CALIB` if set,
 out of the box. Calling `load_calibration(path)` later overrides the choice.
 
 Diagnostics: `channel`, `can_id`, `mst_id`, `is_connected`, `is_enabled`, `config`,
-`motion_config`, and `last_send_error` (why the last low-level frame did not go out).
+`motion_config`, `last_send_error` (why the last low-level frame did not go out), and the
+`last_*_result` snapshots.
 
 ### Lifecycle
 
 | Method | Returns | What it does |
 | --- | --- | --- |
 | `connect()` | `bool` | Opens SocketCAN and registers the single motor. Repeated calls return `True`. Raises `ConnectError` / `CommError` on failure. |
-| `disconnect()` | `None` | Disables the motor, then closes the bus. Idempotent and non-throwing. |
-| `enable(retries=None)` | `bool` | Full init: disable → MIT mode → enable → hold, verified by a fresh status frame (`err == 1`). Retries; clears real faults between attempts. |
+| `disconnect()` | `None` | Disables the motor (unless `disable_on_disconnect=False`), then closes the bus. Idempotent and non-throwing. |
+| `enable(retries=None)` | `EnableResult` | Full init: disable → MIT mode → enable → hold, verified by a fresh status frame (`err == 1`). `ok`, `tries` and the last `state` are on the result. Retries; clears real faults between attempts. |
 | `disable()` | `bool` | Torque off; the jaws become back-drivable. |
+| `stop()` | `None` | Emergency stop: sends one zero-torque MIT frame and **keeps the motor enabled**, so the jaws stay back-drivable and the next command needs no re-enable. No-op when not connected/enabled. One frame only — stream zero-gain frames for a sustained hold. |
 | `clear_fault()` | `bool` | Clears latched UV/OC/OT faults and re-enables. Raises `HardwareError` if it cannot. |
 | `set_zero()` | `bool` | Makes the **current encoder angle** zero via cmd 0xFE, disables first, re-enables, and requires the read-back to be within 1e-3 rad. **Irreversible** — writes the motor's flash. |
 | `calibrate(save=True)` | `CalibrationData` | Probes both mechanical limits with low stiffness and updates `config`; `save=True` writes the per-channel path. Blocking; the jaws move. |
-| `load_calibration(path=None)` | `bool` | With `path`, that file is the only source tried (no fallback). Without it: `$LITEGRIP_CALIB`, then the per-channel file, then the factory file. `False` when nothing readable was found. |
+| `load_calibration(path=None, template=None)` | `bool` | With `path`, that file is the only source tried (no fallback). Without it: `$LITEGRIP_CALIB`, then the per-channel file, then the factory file. `template=` (`"normal"` / `"reverse"`) is the deprecated 1.x selector and never falls back; it and `path` are mutually exclusive. `False` when nothing readable was found. |
+| `load_template(name)` | `bool` | Deprecated alias for `load_calibration(template=name)`. |
 | `save_calibration(path=None)` | `str` | Writes the active calibration; default `~/.litegrip/<channel>_calibration.json`. Returns the path. |
 | `default_calibration_path(channel="can0")` | `str` | Module-level helper for that default path. |
 
 ### Motion
 
-All motion is blocking and requires connected + enabled + calibrated. These methods return `bool`:
-`True` means the motion reached its goal; `False` means it ran but did not (the reason is logged).
+All motion is blocking and requires connected + enabled + calibrated. These methods return
+`MoveResult`, `GraspResult` or `ReleaseResult` (each truthy only when `ok` is true — `ok` means the
+motion reached its goal, a falsy result means it ran but did not, and the reason is logged).
 
 | Method | Success means |
 | --- | --- |
@@ -125,7 +142,8 @@ All motion is blocking and requires connected + enabled + calibrated. These meth
 | `set_motor_angle(angle_rad, speed_mm_s=None)` | Same, in motor radians. |
 | `follow_gripper_distance(distance_mm, kp=None, kd=None, dq=0.0, tau=0.0, force_feedback=None)` | One MIT follow frame was sent (teleoperation; no ramp). See [Teleoperation](#teleoperation). |
 | `grasp(force_n=None, hold_s=0.0)` | Adaptive close until stall, then a pure torque hold at `force_n × 0.1 Nm`. Near the closed stop, one short verification squeeze runs before hand-over; if it still moves, the stop was a free-air stiction pocket and the grasp returns false. `hold_s=0` holds until `release()`, a fault, or Ctrl+C. False on no-bite, travel guard, protection, or a hold-phase bus failure; an approach-phase bus failure raises `CommError`. |
-| `release(clearance_mm=10.0)` | Thread-safe: ends an in-progress grasp and opens `clearance_mm` beyond the declared grip pose, clamped to the calibrated open limit. Works from another thread while `grasp(hold_s=0)` blocks. Use `disable()` for an emergency torque cut. |
+| `release(clearance_mm=10.0)` | Thread-safe: ends an in-progress grasp and opens `clearance_mm` beyond the declared grip pose, clamped to the calibrated open limit. Works from another thread while `grasp(hold_s=0)` blocks. Use `stop()` for a zero-torque hold or `disable()` for a torque cut. |
+| `move_at_speed(target_mm, speed_mm_s=30.0, kp=None, kd=None)` | **Deprecated** 1.x positioning command; returns `MoveResult`. Use `set_gripper_distance()` (default speed 50 mm/s, not 30). |
 
 The default speed is `MotionConfig.speed_mm_s` (50 mm/s). `None` in any speed argument selects it.
 

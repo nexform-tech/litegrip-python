@@ -1,4 +1,4 @@
-"""Hardware-free smoke test for the complete public ``Gripper`` surface.
+"""Hardware-free smoke test for the complete public ``LiteGrip`` surface.
 
 Everything here goes through the documented API, with the bus replaced by
 ``tests/fake_can.py``.  It is the guard that the facade — not just the engine —
@@ -15,7 +15,7 @@ from unittest import mock
 
 import _sdkpath  # noqa: F401
 import litegrip
-from litegrip import (CommandError, Gripper, MotionConfig, NotInitializedError,
+from litegrip import (CommandError, LiteGrip, MotionConfig, NotInitializedError,
                       default_calibration_path)
 
 from fake_can import POS_CLOSED_RAD, POS_OPEN_RAD, make_gripper
@@ -44,7 +44,7 @@ class TestConstructor(unittest.TestCase):
         with tempfile.TemporaryDirectory() as home:
             with mock.patch.dict(os.environ, {"HOME": home}, clear=False):
                 os.environ.pop("LITEGRIP_CALIB", None)
-                g = Gripper()
+                g = LiteGrip()
         self.assertEqual(g.channel, "can0")
         self.assertEqual(g.can_id, 0x08)
         self.assertEqual(g.mst_id, 0x18)          # no auto-detect
@@ -52,7 +52,7 @@ class TestConstructor(unittest.TestCase):
         self.assertFalse(g.is_enabled)
 
     def test_auto_loads_the_factory_calibration(self):
-        g = Gripper("vcan0")
+        g = LiteGrip("vcan0")
         self.assertTrue(g.config.calibrated)
         # The bundled file sets calibrated=true, so distance commands work out
         # of the box.
@@ -60,14 +60,14 @@ class TestConstructor(unittest.TestCase):
 
     def test_motion_config_is_accepted(self):
         motion = MotionConfig(speed_mm_s=12.0)
-        g = Gripper("vcan0", motion_config=motion)
+        g = LiteGrip("vcan0", motion_config=motion)
         self.assertIs(g.motion_config, motion)
 
     def test_invalid_ids_are_rejected(self):
         for kwargs in ({"can_id": -1}, {"can_id": 0x800},
                        {"mst_id": 0x800}):
             with self.assertRaises(CommandError):
-                Gripper("can0", **kwargs)
+                LiteGrip("can0", **kwargs)
 
     def test_default_calibration_path_is_per_channel(self):
         path = default_calibration_path("can7")
@@ -79,14 +79,14 @@ class TestGettersNeedAConnection(unittest.TestCase):
     """A getter must not answer with a plausible zero before connect()."""
 
     def test_every_getter_raises(self):
-        g = Gripper("vcan0")
+        g = LiteGrip("vcan0")
         for name in GETTERS:
             with self.subTest(getter=name):
                 with self.assertRaises(NotInitializedError):
                     getattr(g, name)()
 
     def test_motion_commands_raise(self):
-        g = Gripper("vcan0")
+        g = LiteGrip("vcan0")
         calls = (
             lambda: g.open(),
             lambda: g.close(),
@@ -156,27 +156,42 @@ class TestFeedback(unittest.TestCase):
         self.assertGreaterEqual(self.fake.refresh_calls, 1)
 
 
-class TestCommandsReturnBool(unittest.TestCase):
-    """Commands report success as a bool; a failed motion is False, not True."""
+class TestCommandsReturnResults(unittest.TestCase):
+    """Commands return result objects; ``ok``/``__bool__`` report success."""
 
     def test_lifecycle_and_motion(self):
         g, fake = make_gripper(stops=True)
-        self.assertIs(g.open(), True)
-        self.assertIs(g.close(), True)
-        self.assertIs(g.set_gripper_distance(40.0), True)
-        self.assertIs(g.set_motor_angle(g.config.pos_closed_rad - 0.5), True)
-        self.assertIs(g.grasp(force_n=5.0, hold_s=0.05), True)
-        self.assertIs(g.release(5.0), True)
+        move = g.open()
+        self.assertIsInstance(move, litegrip.MoveResult)
+        self.assertIs(move.ok, True)
+        self.assertIs(g.last_move_result, move)
+        self.assertTrue(g.close())
+        self.assertTrue(g.set_gripper_distance(40.0))
+        self.assertTrue(g.set_motor_angle(g.config.pos_closed_rad - 0.5))
+        grasp = g.grasp(force_n=5.0, hold_s=0.05)
+        self.assertIsInstance(grasp, litegrip.GraspResult)
+        self.assertIs(grasp.ok, True)
+        self.assertIs(g.last_grasp_result, grasp)
+        release = g.release(5.0)
+        self.assertIsInstance(release, litegrip.ReleaseResult)
+        self.assertIs(release.ok, True)
+        self.assertIs(g.last_release_result, release)
 
     def test_enable_disable_clear_fault(self):
         g, fake = make_gripper(err=0, initialize_results=[True])
-        self.assertIs(g.enable(), True)
+        enabled = g.enable()
+        self.assertIsInstance(enabled, litegrip.EnableResult)
+        self.assertIs(enabled.ok, True)
+        self.assertIs(g.last_enable_result, enabled)
         self.assertIs(g.disable(), True)
         self.assertIs(g.clear_fault(), True)
 
-    def test_a_blocked_absolute_move_returns_false(self):
+    def test_a_blocked_absolute_move_is_not_ok(self):
         g, fake = make_gripper(block_rad=POS_OPEN_RAD + 0.03)
-        self.assertIs(g.set_gripper_distance(40.0), False)
+        move = g.set_gripper_distance(40.0)
+        self.assertIs(move.ok, False)
+        self.assertIs(bool(move), False)
+        self.assertTrue(move.stalled)
 
     def test_invalid_arguments_raise(self):
         g, _ = make_gripper()
@@ -328,7 +343,7 @@ class TestForceFeedback(unittest.TestCase):
         self.assertEqual(self.fake.frames, [])
 
     def test_enabled_but_disconnected_raises(self):
-        g = Gripper("vcan0")
+        g = LiteGrip("vcan0")
         g.configure_force_feedback(enabled=True)
         with self.assertRaises(NotInitializedError):
             g.render_force_feedback(20.0)
@@ -341,36 +356,126 @@ class TestSetZeroIsOnTheSurface(unittest.TestCase):
         self.assertEqual(fake.calls, ["disable", "set_zero", "initialize"])
 
 
-class TestNoRemovedPublicNames(unittest.TestCase):
-    """Direct replacement: the old facade and result types are gone."""
+class TestRestoredCompatibilitySurface(unittest.TestCase):
+    """The 1.x names the downstream issue depends on are back."""
 
-    def test_old_names_are_not_exported(self):
+    def test_names_are_exported(self):
         for name in ("LiteGrip", "MoveResult", "GraspResult", "ReleaseResult",
                      "EnableResult", "WriteZeroResult", "HoldResult",
-                     "MoveProgress", "GripperInfo", "GripperStatus",
-                     "GripperMode", "list_templates", "CALIB_TEMPLATES",
-                     "DEFAULT_CALIB", "default_calib_path",
+                     "MoveProgress", "list_templates", "CALIB_TEMPLATES",
+                     "DEFAULT_CALIB", "default_calib_path"):
+            with self.subTest(name=name):
+                self.assertTrue(hasattr(litegrip, name))
+        self.assertEqual(litegrip.list_templates(), ["normal", "reverse"])
+
+    def test_removed_names_stay_removed(self):
+        for name in ("GripperInfo", "GripperStatus", "GripperMode",
                      "Trajectory", "TrajectoryRecorder", "GripperTeleop",
                      "ZenohTeleopTransport"):
             with self.subTest(name=name):
                 self.assertFalse(hasattr(litegrip, name))
 
-    def test_removed_methods_are_not_on_the_gripper(self):
-        g = Gripper("vcan0")
-        for name in ("home", "goto", "goto_rad", "move_to", "move_at_speed",
-                     "move_at_speed_rad", "request_release", "stop",
+    def test_legacy_methods_are_present(self):
+        g = LiteGrip("vcan0")
+        for name in ("stop", "move_at_speed", "load_template"):
+            with self.subTest(name=name):
+                self.assertTrue(hasattr(g, name))
+
+    def test_still_removed_methods_are_absent(self):
+        g = LiteGrip("vcan0")
+        for name in ("home", "goto", "goto_rad", "move_to",
+                     "move_at_speed_rad", "request_release",
                      "send_mit_frame", "enter_zero_gravity",
                      "exit_zero_gravity", "read_param", "get_info",
                      "get_position", "get_position_rad", "get_force",
                      "get_torque", "get_error", "get_temperature",
                      "is_moving", "is_grasped", "wait_for_ready", "poll",
                      "calibrate_manual", "calibrate_guided", "zero",
-                     "write_zero", "load_template", "list_templates",
+                     "write_zero", "list_templates",
                      "record", "play", "teleop_start", "session",
                      "get_voltage", "get_bus_current", "get_motor_current",
                      "get_error_code"):
             with self.subTest(name=name):
                 self.assertFalse(hasattr(g, name))
+
+
+class TestStopAndDisconnectPolicy(unittest.TestCase):
+    """stop() keeps the motor enabled; disable_on_disconnect is honoured."""
+
+    def test_stop_sends_one_zero_gain_frame_and_stays_enabled(self):
+        g, fake = make_gripper()
+        before = len(fake.frames)
+        self.assertIsNone(g.stop())
+        self.assertEqual(len(fake.frames), before + 1)
+        frame = fake.frames[-1]
+        self.assertEqual((frame.kp, frame.kd, frame.dq, frame.tau_ff),
+                         (0.0, 0.0, 0.0, 0.0))
+        self.assertTrue(g.is_enabled)
+
+    def test_stop_is_a_noop_when_disabled(self):
+        g, fake = make_gripper()
+        g.disable()
+        before = len(fake.frames)
+        g.stop()
+        self.assertEqual(len(fake.frames), before)
+
+    def test_disable_on_disconnect_false_leaves_the_motor_enabled(self):
+        g, fake = make_gripper()
+        g.disable_on_disconnect = False
+        seen = []
+        fake.disconnect = lambda disable=True: seen.append(disable)
+        g.disconnect()
+        self.assertEqual(seen, [False])
+
+    def test_disable_on_disconnect_defaults_to_true(self):
+        g, fake = make_gripper()
+        seen = []
+        fake.disconnect = lambda disable=True: seen.append(disable)
+        g.disconnect()
+        self.assertEqual(seen, [True])
+
+    def test_disable_on_disconnect_property_is_settable(self):
+        g, fake = make_gripper()
+        self.assertTrue(g.disable_on_disconnect)
+        g.disable_on_disconnect = False
+        self.assertFalse(g.disable_on_disconnect)
+
+
+class TestCalibrationTemplateSurface(unittest.TestCase):
+    """load_calibration(template=...) and the mount= constructor argument."""
+
+    def test_template_sets_direction(self):
+        g = LiteGrip("vcan0")
+        self.assertTrue(g.load_calibration(template="reverse"))
+        self.assertEqual(g.config.mount, "reverse")
+        self.assertTrue(g.load_calibration(template="normal"))
+        self.assertEqual(g.config.mount, "normal")
+
+    def test_unknown_template_raises(self):
+        g = LiteGrip("vcan0")
+        with self.assertRaises(CommandError):
+            g.load_calibration(template="sideways")
+
+    def test_path_and_template_are_exclusive(self):
+        g = LiteGrip("vcan0")
+        with self.assertRaises(CommandError):
+            g.load_calibration(path="/tmp/x.json", template="normal")
+
+    def test_mount_constructor_argument(self):
+        g = LiteGrip("vcan0", mount="reverse")
+        self.assertEqual(g.config.mount, "reverse")
+
+    def test_load_template_is_a_deprecated_alias(self):
+        g = LiteGrip("vcan0")
+        self.assertTrue(g.load_template("reverse"))
+        self.assertEqual(g.config.close_sign, -1.0)
+
+    def test_move_at_speed_returns_a_move_result(self):
+        g, fake = make_gripper(stops=True)
+        result = g.move_at_speed(40.0)
+        self.assertIsInstance(result, litegrip.MoveResult)
+        self.assertTrue(result.ok)
+        self.assertIs(g.last_move_result, result)
 
 
 if __name__ == "__main__":

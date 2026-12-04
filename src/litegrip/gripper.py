@@ -1,24 +1,27 @@
 """LiteGrip SDK — high-level gripper API.
 
-:class:`Gripper` is the primary entry point.  It manages a single gripper
+:class:`LiteGrip` is the primary entry point.  It manages a single gripper
 motor (DM4310) over CAN, exposing open/close, absolute positioning, adaptive
 grasping and calibrated feedback.
 
 Example::
 
-    from litegrip import Gripper
+    from litegrip import LiteGrip
 
-    with Gripper(channel="can0") as gripper:
+    with LiteGrip(channel="can0") as gripper:
         gripper.enable()          # retries until the status frame says err == 1
         gripper.open()
         gripper.grasp(force_n=20.0, hold_s=3.0)
         print(gripper.get_motor_data())
 
-All motion is blocking.  Commands return ``True`` only when the motion
-actually reached its goal; a motion that ran but failed returns ``False`` and
-logs the reason.  Invalid arguments or state raise :class:`CommandError` /
-:class:`NotInitializedError`; transport and hardware failures raise
-:class:`CommError` / :class:`HardwareError`.
+All motion is blocking.  Commands return a result object (``MoveResult``,
+``GraspResult``, ``ReleaseResult``, ``EnableResult``) whose ``ok`` attribute —
+and ``bool()`` — tell whether the motion actually reached its goal; the
+result also carries the measured state and the failure flags, and the same
+snapshot stays available as ``last_move_result`` / ``last_grasp_result`` /
+``last_release_result`` / ``last_enable_result``.  Invalid arguments or state
+raise :class:`CommandError` / :class:`NotInitializedError`; transport and
+hardware failures raise :class:`CommError` / :class:`HardwareError`.
 """
 
 from __future__ import annotations
@@ -32,9 +35,12 @@ import time
 from typing import Optional
 
 from .actions import (
+    EnableResult,
+    GraspResult,
     GripperActions,
     MotionConfig,
     MoveResult,
+    ReleaseResult,
     WriteZeroResult,
     _check_calibrated,
     clamp_to_travel,
@@ -73,6 +79,26 @@ _FACTORY_CALIB = os.path.join(os.path.dirname(__file__),
 #: Fields a calibration file must carry.  Everything else is optional.
 _REQUIRED_CALIB_KEYS = ("zero_position_rad", "max_position_rad", "rad_to_mm")
 
+#: Legacy calibration templates, kept for backward compatibility.
+#:
+#: The shipped grippers have one mounting, which the factory calibration
+#: already describes, so new code uses a no-argument ``load_calibration()`` or
+#: an explicit ``path=``.  Each template is a pair of nominal limits whose
+#: *ordering* declares the mounting direction (the ``normal`` one closes at the
+#: larger rad value); it is a labelling seed, not a per-unit calibration — run
+#: :meth:`LiteGrip.calibrate` to measure the real travel.
+CALIB_TEMPLATES = {
+    "normal": os.path.join(os.path.dirname(__file__), "calibration_normal.json"),
+    "reverse": os.path.join(os.path.dirname(__file__), "calibration_reverse.json"),
+}
+
+#: The pre-per-channel calibration location, kept exported for old imports.
+#: :meth:`LiteGrip.load_calibration` no longer reads it automatically; name it
+#: explicitly (``path=``) or point ``LITEGRIP_CALIB`` at it.
+_LEGACY_CALIB_PATH = os.path.join(
+    os.path.expanduser("~"), ".litegrip", "litegrip_calibration.json")
+DEFAULT_CALIB = os.environ.get("LITEGRIP_CALIB", _LEGACY_CALIB_PATH)
+
 
 def default_calibration_path(channel: str = DefaultParams.CAN_CHANNEL) -> str:
     """Where the calibration for *channel* is saved and loaded from.
@@ -82,12 +108,32 @@ def default_calibration_path(channel: str = DefaultParams.CAN_CHANNEL) -> str:
     two grippers on one machine (``can0`` / ``can1``, both at CAN ID 0x08)
     overwrite each other's direction and travel.
 
-    This is :meth:`Gripper.save_calibration`'s destination and the second entry
-    in :meth:`Gripper.load_calibration`'s search order.  ``HOME`` is read per
+    This is :meth:`LiteGrip.save_calibration`'s destination and the second entry
+    in :meth:`LiteGrip.load_calibration`'s search order.  ``HOME`` is read per
     call, so a caller (or a test) can redirect it.
     """
     return os.path.join(os.path.expanduser("~"), ".litegrip",
                         f"{channel}_calibration.json")
+
+
+def default_calib_path(channel: str = DefaultParams.CAN_CHANNEL) -> str:
+    """Deprecated alias for :func:`default_calibration_path`.
+
+    ``LITEGRIP_CALIB`` still wins when it is set, matching the 1.x behaviour.
+    """
+    env = os.environ.get("LITEGRIP_CALIB")
+    if env:
+        return env
+    return default_calibration_path(channel)
+
+
+def list_templates() -> list:
+    """The legacy calibration template names, in declaration order.
+
+    **Deprecated.**  Kept so existing callers keep working; new code should use
+    :meth:`LiteGrip.calibrate` or an explicit ``load_calibration(path=...)``.
+    """
+    return list(CALIB_TEMPLATES)
 
 
 def _read_calibration(path: str) -> Optional[dict]:
@@ -101,7 +147,7 @@ def _read_calibration(path: str) -> Optional[dict]:
     return data if isinstance(data, dict) else None
 
 
-class Gripper:
+class LiteGrip:
     """LiteGrip adaptive two-finger gripper.
 
     Parameters
@@ -115,6 +161,15 @@ class Gripper:
     motion_config:
         Motion parameters for the high-level moves (see
         :class:`~litegrip.actions.MotionConfig`).
+    disable_on_disconnect:
+        ``True`` (default) → :meth:`disconnect` sends a disable command first,
+        so the gripper goes limp when the object is released.  Set ``False``
+        to leave the motor enabled after the bus is closed (the teleoperation
+        workflow relies on this).
+    mount:
+        **Deprecated.**  ``"normal"`` / ``"reverse"`` loads the matching
+        legacy calibration template; direction is normally carried by the
+        ordering of the calibrated limits.
 
     A calibration is loaded in the constructor, in this order: the file named
     by ``LITEGRIP_CALIB``, then ``~/.litegrip/<channel>_calibration.json`` if it
@@ -123,7 +178,7 @@ class Gripper:
 
     The gripper works as a context manager::
 
-        with Gripper("can0") as gripper:
+        with LiteGrip("can0") as gripper:
             gripper.enable()
             gripper.open()
     """
@@ -134,6 +189,8 @@ class Gripper:
         can_id: int = GripperParams.CAN_ID,
         mst_id: int = GripperParams.MST_ID,
         motion_config: Optional[MotionConfig] = None,
+        disable_on_disconnect: bool = True,
+        mount: Optional[str] = None,
     ):
         if not isinstance(channel, str) or not channel:
             raise CommandError(f"channel 必须是非空的 CAN 接口名：{channel!r}")
@@ -150,7 +207,12 @@ class Gripper:
         self._can: Optional[CanBus] = None
         self._connected = False
         self._enabled = False
+        self._disable_on_disconnect = bool(disable_on_disconnect)
         self._last_send_error: Optional[Exception] = None
+        self._last_enable_result: Optional[EnableResult] = None
+        self._last_move_result: Optional[MoveResult] = None
+        self._last_grasp_result: Optional[GraspResult] = None
+        self._last_release_result: Optional[ReleaseResult] = None
         # Reentrant lock around the low-level CAN I/O that a grasp thread and
         # the caller (release, state reads) share.
         self._io_lock = threading.RLock()
@@ -169,6 +231,11 @@ class Gripper:
         # factory file sets calibrated=true, so distance commands work before
         # the first site calibration.
         self.load_calibration()
+
+        if mount is not None:
+            log.warning("mount=%r 已弃用：方向由标定限位的数值顺序表达，"
+                        "正在加载对应的旧标定模板", mount)
+            self.load_template(mount)
 
     # ═══════════════════════════════════════════════════════════════════
     # Properties
@@ -219,6 +286,37 @@ class Gripper:
         """
         return self._last_send_error
 
+    @property
+    def disable_on_disconnect(self) -> bool:
+        """Whether :meth:`disconnect` disables the motor before closing the bus.
+
+        Defaults to ``True``; settable at any time, like the 1.x property.
+        """
+        return self._disable_on_disconnect
+
+    @disable_on_disconnect.setter
+    def disable_on_disconnect(self, value: bool) -> None:
+        self._disable_on_disconnect = bool(value)
+
+    # The same result objects the commands return, kept for callers that
+    # inspect the outcome after the fact instead of keeping the return value.
+    @property
+    def last_enable_result(self) -> Optional[EnableResult]:
+        return self._last_enable_result
+
+    @property
+    def last_move_result(self) -> Optional[MoveResult]:
+        """Result of the last open/close/position/move_at_speed command."""
+        return self._last_move_result
+
+    @property
+    def last_grasp_result(self) -> Optional[GraspResult]:
+        return self._last_grasp_result
+
+    @property
+    def last_release_result(self) -> Optional[ReleaseResult]:
+        return self._last_release_result
+
     # ═══════════════════════════════════════════════════════════════════
     # Lifecycle
     # ═══════════════════════════════════════════════════════════════════
@@ -254,11 +352,16 @@ class Gripper:
 
         self._can = can
         self._connected = True
-        log.info("Gripper connected: %s", self)
+        log.info("LiteGrip connected: %s", self)
         return True
 
     def disconnect(self) -> None:
-        """Disable the motor (zero torque), then close the bus.
+        """Disable the motor (if ``disable_on_disconnect``), then close the bus.
+
+        With the default ``disable_on_disconnect=True`` the motor is disabled
+        first, so releasing the object leaves the gripper limp.  Setting the
+        flag to ``False`` closes the bus while the motor stays enabled — the
+        1.x teleoperation behaviour.
 
         Idempotent and non-throwing: a disconnect must not leave the jaws
         pressing or leak the socket.
@@ -269,11 +372,11 @@ class Gripper:
         if can is None:
             return
         try:
-            can.disconnect(disable=True)
+            can.disconnect(disable=self._disable_on_disconnect)
         except Exception as e:                           # noqa: BLE001
             log.warning("断开连接时出错（资源仍已释放）：%s", e)
 
-    def enable(self, retries: Optional[int] = None) -> bool:
+    def enable(self, retries: Optional[int] = None) -> EnableResult:
         """Enable the motor and verify it actually took.
 
         Full init: disable → MIT mode → enable → hold.  The result is read back
@@ -285,19 +388,42 @@ class Gripper:
             retries: Attempts; ``None`` uses ``MotionConfig.enable_retries``.
 
         Returns:
-            True only when a status frame reported ``err == 1``.
+            An :class:`~litegrip.actions.EnableResult`; ``ok`` is True only
+            when a status frame reported ``err == 1``.  ``tries`` and the last
+            ``state`` say why it failed.  The same object is available as
+            :attr:`last_enable_result`.
         """
         result = self._actions.enable(retries)
         self._enabled = result.ok
+        self._last_enable_result = result
         if not result.ok:
             state = result.state
             log.warning("使能失败（%d 次尝试，err=%s）", result.tries,
                         "无状态帧" if state is None else state.error_code)
-        return result.ok
+        return result
 
     def disable(self) -> bool:
         """Disable the motor (torque off).  The jaws become back-drivable."""
         return self._actions.disable()
+
+    def stop(self) -> None:
+        """Emergency stop — send one zero-torque MIT frame.
+
+        Does **not** disable the motor: it stays enabled but exerts zero
+        torque, so the jaws can be back-driven.  Unlike :meth:`disable`, the
+        next MIT command does not need a re-enable.
+
+        A no-op when not connected or not enabled.  One frame only — the
+        DM4310 latches a communication-loss fault after roughly 400 ms of
+        silence, so a sustained hold must stream zero-gain frames from the
+        caller's loop (for example through
+        :meth:`follow_gripper_distance` with ``kp=kd=tau=0``).
+        """
+        if self._can is None or not self._enabled:
+            return
+        with self._io_lock:
+            self._send_mit_frame(0.0, 0.0, 0.0)
+            self._can.update_state(timeout_s=0.02)
 
     def clear_fault(self) -> bool:
         """Clear latched faults (UV / OC / OT) and re-enable.
@@ -399,13 +525,20 @@ class Gripper:
     # Calibration persistence
     # ═══════════════════════════════════════════════════════════════════
 
-    def load_calibration(self, path: Optional[str] = None) -> bool:
+    def load_calibration(self, path: Optional[str] = None,
+                         template: Optional[str] = None) -> bool:
         """Load calibration into :attr:`config`.
 
-        Search order when *path* is omitted: ``LITEGRIP_CALIB`` if set, then
-        ``~/.litegrip/<channel>_calibration.json``, then the bundled factory
-        file.  An explicit *path* is the only source tried.  The first readable
-        file wins.
+        Search order when neither argument is given: ``LITEGRIP_CALIB`` if set,
+        then ``~/.litegrip/<channel>_calibration.json``, then the bundled
+        factory file.  An explicit *path* is the only source tried.
+
+        ``template`` is the deprecated 1.x selector: ``"normal"`` or
+        ``"reverse"`` loads the matching bundled template and, unlike *path*,
+        **never** falls back to the factory file — an unreadable template is an
+        error.  *path* and *template* are mutually exclusive.  Templates are a
+        direction seed, not a per-unit calibration; run :meth:`calibrate` for
+        real limits.
 
         A file that names another ``channel`` is loaded with a warning — the
         channel is the identity key when two grippers share CAN ID 0x08.
@@ -415,10 +548,21 @@ class Gripper:
             (formatted JSON errors count as unreadable).
 
         Raises:
-            CommandError: the file is readable but not a valid calibration
-                (missing required fields, or non-finite values).
+            CommandError: both *path* and *template* were given; the template
+                name is unknown; a template could not be read; or the loaded
+                file is not a valid calibration (missing required fields, or
+                non-finite values).
         """
-        if path is not None:
+        if path is not None and template is not None:
+            raise CommandError("load_calibration 的 path 与 template 只能给一个")
+        strict = template is not None
+        if template is not None:
+            if template not in CALIB_TEMPLATES:
+                raise CommandError(
+                    f"未知的标定模板 {template!r}，可选："
+                    f"{', '.join(CALIB_TEMPLATES)}")
+            sources = [CALIB_TEMPLATES[template]]
+        elif path is not None:
             sources = [os.fspath(path)]
         else:
             env = os.environ.get("LITEGRIP_CALIB")
@@ -439,6 +583,9 @@ class Gripper:
                 break
 
         if data is None:
+            if strict:
+                raise CommandError(
+                    f"标定模板 {template!r} 读不到：{sources[0]}")
             log.warning("No calibration found (tried: %s). "
                         "Run calibrate() and save_calibration(), or point "
                         "LITEGRIP_CALIB at a file.", ", ".join(sources))
@@ -502,6 +649,16 @@ class Gripper:
                  "闭合时 rad 增大" if s > 0 else "闭合时 rad 减小")
         return True
 
+    def load_template(self, name: str) -> bool:
+        """Deprecated: load a legacy calibration template by name.
+
+        Equivalent to ``load_calibration(template=name)``; see
+        :data:`CALIB_TEMPLATES`.
+        """
+        log.warning("load_template(%r) 已弃用：改用 "
+                    "load_calibration(template=...)", name)
+        return self.load_calibration(template=name)
+
     def save_calibration(self, path: Optional[str] = None) -> str:
         """Write the active calibration to a JSON file.
 
@@ -545,7 +702,7 @@ class Gripper:
     # Motion
     # ═══════════════════════════════════════════════════════════════════
 
-    def open(self, speed_mm_s: Optional[float] = None) -> bool:
+    def open(self, speed_mm_s: Optional[float] = None) -> MoveResult:
         """Open the gripper toward the calibrated open limit.
 
         A continuous ramp; the command is capped at the calibrated travel, so
@@ -557,16 +714,19 @@ class Gripper:
             speed_mm_s: Opening speed; ``None`` uses ``MotionConfig.speed_mm_s``.
 
         Returns:
-            True when the jaws pressed and parked near the calibrated open
-            limit (or reached the work stroke) without tripping the stall
-            guard.  False otherwise; the reason is logged.
+            A :class:`~litegrip.actions.MoveResult`; ``ok`` is True when the
+            jaws pressed and parked near the calibrated open limit (or reached
+            the work stroke) without tripping the stall guard.  False
+            otherwise; the reason is logged and the flags (``reached`` /
+            ``stalled`` / ``protected``) are on the result.
         """
         self._check_connected()
         result = self._actions.open(speed_mm_s)
+        self._last_move_result = result
         self._report_move("open", result)
-        return result.ok
+        return result
 
-    def close(self, speed_mm_s: Optional[float] = None) -> bool:
+    def close(self, speed_mm_s: Optional[float] = None) -> MoveResult:
         """Close the gripper toward the calibrated closed limit.
 
         A continuous ramp with the command capped at the calibrated travel; the
@@ -577,16 +737,18 @@ class Gripper:
             speed_mm_s: Closing speed; ``None`` uses ``MotionConfig.speed_mm_s``.
 
         Returns:
-            True when the jaws pressed and parked near the calibrated closed
-            limit.  False otherwise; the reason is logged.
+            A :class:`~litegrip.actions.MoveResult`; ``ok`` is True when the
+            jaws pressed and parked near the calibrated closed limit.  False
+            otherwise; the reason is logged and the flags are on the result.
         """
         self._check_connected()
         result = self._actions.close(speed_mm_s)
+        self._last_move_result = result
         self._report_move("close", result)
-        return result.ok
+        return result
 
     def set_gripper_distance(self, distance_mm: float,
-                             speed_mm_s: Optional[float] = None) -> bool:
+                             speed_mm_s: Optional[float] = None) -> MoveResult:
         """Move to an absolute opening in millimetres (0 = fully closed).
 
         Normal positioning between the calibrated limits: no limit press, and
@@ -598,7 +760,8 @@ class Gripper:
                 ``MotionConfig.speed_mm_s``.
 
         Returns:
-            True when the jaws reached the target and did not stall.
+            A :class:`~litegrip.actions.MoveResult`; ``ok`` is True when the
+            jaws reached the target and did not stall.
 
         Raises:
             CommandError: ``distance_mm`` is not finite, or the configuration
@@ -607,7 +770,7 @@ class Gripper:
         return self._set_position(distance_mm, speed_mm_s, distance=True)
 
     def set_motor_angle(self, angle_rad: float,
-                        speed_mm_s: Optional[float] = None) -> bool:
+                        speed_mm_s: Optional[float] = None) -> MoveResult:
         """Move to an absolute motor angle in radians.
 
         Normal positioning between the calibrated limits: no limit press, and
@@ -619,13 +782,34 @@ class Gripper:
                 ``MotionConfig.speed_mm_s``.
 
         Returns:
-            True when the jaws reached the target and did not stall.
+            A :class:`~litegrip.actions.MoveResult`; ``ok`` is True when the
+            jaws reached the target and did not stall.
 
         Raises:
             CommandError: ``angle_rad`` is not finite, or the configuration is
                 uncalibrated.
         """
         return self._set_position(angle_rad, speed_mm_s, distance=False)
+
+    def move_at_speed(self, target_mm: float,
+                      speed_mm_s: float = 30.0,
+                      kp: Optional[float] = None,
+                      kd: Optional[float] = None) -> MoveResult:
+        """Deprecated 1.x positioning command — use
+        :meth:`set_gripper_distance`.
+
+        ``target_mm`` is an absolute opening from the closed stop (0 = closed),
+        moved as a bounded ramp at ``speed_mm_s``.  The 1.x default speed was
+        30 mm/s; :meth:`set_gripper_distance` uses ``MotionConfig.speed_mm_s``.
+        ``kp`` / ``kd`` override the MIT gains for this move only.
+
+        Returns:
+            A :class:`~litegrip.actions.MoveResult` (``ok`` = reached and not
+            stalled).
+        """
+        log.warning("move_at_speed() 已弃用：改用 set_gripper_distance()")
+        return self._set_position(target_mm, speed_mm_s, distance=True,
+                                  kp=kp, kd=kd, label="move_at_speed")
 
     def follow_gripper_distance(
         self,
@@ -846,7 +1030,7 @@ class Gripper:
         return self._send_mit_frame(0.0, 0.0, kd_v, 0.0, tau_v)
 
     def grasp(self, force_n: Optional[float] = None,
-              hold_s: float = 0.0) -> bool:
+              hold_s: float = 0.0) -> GraspResult:
         """Adaptive grasp — close until stall, then hold with a set force.
 
         Blocking.  The approach carries the force budget, so hitting an object
@@ -862,12 +1046,16 @@ class Gripper:
             hold_s: Hold duration in seconds; ``0`` = until release/fault.
 
         Returns:
-            True only when the hold was established and ended normally.  False
-            on no-bite, travel guard, protection, or comm failure; the reason
-            is logged.
+            A :class:`~litegrip.actions.GraspResult`; ``ok`` is True only when
+            the hold was established and ended normally.  False on no-bite,
+            travel guard, protection, or comm failure; ``no_bite`` /
+            ``travel_guard`` / ``released`` / ``cycles`` are on the result and
+            the reason is logged.  The same object is available as
+            :attr:`last_grasp_result`.
         """
         self._check_connected()
         result = self._actions.grasp(force_n, hold_s)
+        self._last_grasp_result = result
         if not result.ok:
             reason = []
             if result.no_bite:
@@ -883,9 +1071,9 @@ class Gripper:
                         "；".join(reason) or "保力被中断",
                         result.force_n, result.stalled, result.reached,
                         result.cycles)
-        return result.ok
+        return result
 
-    def release(self, clearance_mm: float = 10.0) -> bool:
+    def release(self, clearance_mm: float = 10.0) -> ReleaseResult:
         """End an in-progress :meth:`grasp` and open the jaws — thread-safe.
 
         Callable from any thread, including while ``grasp(hold_s=0)`` blocks in
@@ -898,19 +1086,25 @@ class Gripper:
                 non-negative finite number.
 
         Returns:
-            True when the release completed.  False on timeout or a failed
-            opening move; the reason is logged.
+            A :class:`~litegrip.actions.ReleaseResult`; ``ok`` is True when the
+            release completed.  ``opened_mm`` is the commanded opening and
+            ``state.position_mm`` the measured one.  False on timeout or a
+            failed opening move; the reason is logged.
         """
         self._check_connected()
         result = self._actions.release(clearance_mm)
+        self._last_release_result = result
         if not result.ok:
             log.warning("release 未完成：目标 %.1f mm（%.5f rad），实测 %.1f mm",
                         result.opened_mm, result.target_rad,
                         result.state.position_mm)
-        return result.ok
+        return result
 
     def _set_position(self, value: float, speed_mm_s: Optional[float],
-                      *, distance: bool) -> bool:
+                      *, distance: bool,
+                      kp: Optional[float] = None,
+                      kd: Optional[float] = None,
+                      label: Optional[str] = None) -> MoveResult:
         """Shared path for :meth:`set_gripper_distance` / :meth:`set_motor_angle`.
 
         The finiteness check is deliberately above the clamp: ``min`` / ``max``
@@ -947,15 +1141,17 @@ class Gripper:
                       if abs(value - self._config.pos_closed_rad)
                       <= abs(value - self._config.pos_open_rad) else "open")
         result = self._actions.ramp_to(clamp_to_travel(self._config, target_rad),
-                                       speed_mm_s=speed)
-        label = "set_gripper_distance" if distance else "set_motor_angle"
+                                       speed_mm_s=speed, kp=kp, kd=kd)
+        self._last_move_result = result
+        if label is None:
+            label = "set_gripper_distance" if distance else "set_motor_angle"
         if not result.ok:
             log.warning(
                 "%s 未到位：目标 %.5f rad（%s），停在 %.5f rad；"
                 "reached=%s stalled=%s protected=%s", label,
                 result.target_rad, toward, result.state.position_rad,
                 result.reached, result.stalled, result.protected)
-        return result.ok
+        return result
 
     @staticmethod
     def _report_move(label: str, result: MoveResult) -> None:
@@ -1207,7 +1403,7 @@ class Gripper:
     # Context manager
     # ═══════════════════════════════════════════════════════════════════
 
-    def __enter__(self) -> "Gripper":
+    def __enter__(self) -> "LiteGrip":
         self.connect()
         return self
 
@@ -1217,7 +1413,7 @@ class Gripper:
     def __repr__(self) -> str:
         status = "已连接" if self._connected else "未连接"
         enabled = "已使能" if self._enabled else "未使能"
-        return (f"Gripper(ch={self._channel}, CAN_ID=0x{self._can_id:02X}, "
+        return (f"LiteGrip(ch={self._channel}, CAN_ID=0x{self._can_id:02X}, "
                 f"MST_ID=0x{self._mst_id:02X}, {status}, {enabled})")
 
     def __str__(self) -> str:

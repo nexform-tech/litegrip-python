@@ -28,7 +28,7 @@ _SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
-from litegrip import Gripper, LiteGripError  # noqa: E402
+from litegrip import LiteGrip, LiteGripError  # noqa: E402
 
 
 def _hex(value: str) -> int:
@@ -67,7 +67,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _print_status(g: Gripper, label: str) -> None:
+def _print_status(g: LiteGrip, label: str) -> None:
     state = g.get_state()
     print(f"\n[{label}] {g}")
     print(f"  position  {state.position_rad:+.4f} rad  ({state.position_mm:+.1f} mm)")
@@ -97,7 +97,7 @@ def _confirm(args) -> bool:
 
 
 def _run(args) -> int:
-    g = Gripper(channel=args.channel, can_id=args.can_id, mst_id=args.mst_id)
+    g = LiteGrip(channel=args.channel, can_id=args.can_id, mst_id=args.mst_id)
     if args.calib is not None:
         g.load_calibration(args.calib)
     if not g.config.calibrated:

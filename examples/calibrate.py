@@ -27,7 +27,7 @@ _SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
-from litegrip import Gripper, LiteGripError, default_calibration_path  # noqa: E402
+from litegrip import LiteGrip, LiteGripError, default_calibration_path  # noqa: E402
 
 
 def _hex(value: str) -> int:
@@ -78,7 +78,7 @@ def _confirm(args) -> bool:
 
 
 def _run(args) -> int:
-    g = Gripper(channel=args.channel, can_id=args.can_id, mst_id=args.mst_id)
+    g = LiteGrip(channel=args.channel, can_id=args.can_id, mst_id=args.mst_id)
     if args.calib is not None:
         if not g.load_calibration(args.calib):
             print(f"error: no calibration could be read from {args.calib}",

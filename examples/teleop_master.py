@@ -37,7 +37,7 @@ _SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
-from litegrip import Gripper, LiteGripError  # noqa: E402
+from litegrip import LiteGrip, LiteGripError  # noqa: E402
 
 _UDP = struct.Struct("!d")
 
@@ -112,7 +112,7 @@ def main(argv=None) -> int:
         print("error: --rate must be positive", file=sys.stderr)
         return 2
 
-    leader = Gripper(channel=args.channel, can_id=args.can_id,
+    leader = LiteGrip(channel=args.channel, can_id=args.can_id,
                      mst_id=args.mst_id)
     if args.calib is not None:
         leader.load_calibration(args.calib)

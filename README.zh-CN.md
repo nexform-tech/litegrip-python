@@ -3,11 +3,15 @@
 [English](https://github.com/nexform-tech/litegrip-python/blob/main/README.md) | [简体中文](https://github.com/nexform-tech/litegrip-python/blob/main/README.zh-CN.md)
 
 **LiteGrip 轻量机械爪系列**的 Python SDK，也是它主要的公开接口。整个设备由
-一个类 `Gripper` 暴露：使能/失能、张开/闭合、绝对定位、自适应力控夹取、标定和
+一个类 `LiteGrip` 暴露：使能/失能、张开/闭合、绝对定位、自适应力控夹取、标定和
 带标定的反馈。
 
 你不需要了解 CAN 或 DM4310 协议。每个动作都是一次阻塞式方法调用，调用自己在
-返回成功前核对结果。**动作跑过但没到位时返回 `False` 并记录原因，绝不静默报成功。**
+返回成功前核对结果。运动方法返回结果对象（`MoveResult`、`GraspResult`、
+`ReleaseResult`、`EnableResult`）：`ok` 属性（以及真值判断）表示动作是否达到目标；
+跑了但没到位时 `ok == False`，原因写日志，实测状态和失败标志都在结果里。同一对象
+可从 `last_move_result` / `last_grasp_result` / `last_release_result` /
+`last_enable_result` 取回。
 
 ## 环境要求
 
@@ -41,6 +45,11 @@ PYTHONPATH=/path/to/litegrip-python/src python3 your_script.py
 示例脚本会自己把仓库的 `src/` 插进 `sys.path`，所以在裸解释器上
 `python3 examples/gripper_example.py --help` 就能跑。
 
+从未发布分支按 commit 安装（`pip install 'litegrip-python @
+git+https://github.com/nexform-tech/litegrip-python.git@<commit>'`）得到的版本号是 `0.0.0`：
+仓库从不回写版本号，语义化发布只在发布工作区写入真正的版本。未发布的工作请锁 commit（或
+用可编辑 checkout）；需要稳定版本号时用 PyPI 发布版。
+
 ## 拉起 CAN 接口
 
 夹爪是 CAN 设备。任何 SDK 调用之前先把接口按 1 Mbit/s 拉起，每次重启后都要
@@ -60,9 +69,9 @@ sudo ip link set can0 up
 ## 快速上手
 
 ```python
-from litegrip import Gripper
+from litegrip import LiteGrip
 
-with Gripper("can0") as gripper:          # 进入时 connect()，退出时 disconnect()
+with LiteGrip("can0") as gripper:          # 进入时 connect()，退出时 disconnect()
     gripper.enable()                     # 重试到状态帧回读 err == 1
     gripper.open()                       # 朝张开侧，默认 50 mm/s
     print(gripper.get_gripper_distance()) # 从闭合零点算起的 mm
@@ -78,7 +87,8 @@ with Gripper("can0") as gripper:          # 进入时 connect()，退出时 disc
 ### 构造函数
 
 ```python
-Gripper(channel="can0", can_id=0x08, mst_id=0x18, motion_config=None)
+LiteGrip(channel="can0", can_id=0x08, mst_id=0x18, motion_config=None,
+         disable_on_disconnect=True, mount=None)
 ```
 
 | 参数 | 含义 |
@@ -87,6 +97,8 @@ Gripper(channel="can0", can_id=0x08, mst_id=0x18, motion_config=None)
 | `can_id` | 电机 CAN ID。 |
 | `mst_id` | 状态帧主站 ID。没有自动探测；默认比 `can_id` 大 0x10。 |
 | `motion_config` | 可选 `MotionConfig`，调整速度、帧间隔、力矩预算等。 |
+| `disable_on_disconnect` | `True`（默认）时 `disconnect()` 先失能再关总线；`False` 则保持使能（1.x 遥操行为）。之后也可通过同名属性修改。 |
+| `mount` | **已弃用**的 `"normal"` / `"reverse"`，加载对应的旧标定模板。方向通常由标定限位的数值顺序表达。 |
 
 构造函数会**自动加载标定**：设置了 `$LITEGRIP_CALIB` 就用它；否则若存在
 `~/.litegrip/<channel>_calibration.json` 就用它；再否则用随包的
@@ -94,27 +106,30 @@ Gripper(channel="can0", can_id=0x08, mst_id=0x18, motion_config=None)
 之后显式调用 `load_calibration(path)` 会覆盖这个选择。
 
 诊断属性：`channel`、`can_id`、`mst_id`、`is_connected`、`is_enabled`、`config`、
-`motion_config`，以及 `last_send_error`（上一帧没发出去的原因）。
+`motion_config`、`last_send_error`（上一帧没发出去的原因），以及 `last_*_result` 快照。
 
 ### 生命周期
 
 | 方法 | 返回 | 作用 |
 | --- | --- | --- |
 | `connect()` | `bool` | 打开 SocketCAN 并注册唯一的电机。重复调用返回 `True`。失败抛 `ConnectError` / `CommError`。 |
-| `disconnect()` | `None` | 先失能，再关闭总线。幂等且不抛异常。 |
-| `enable(retries=None)` | `bool` | 完整初始化：失能 → MIT 模式 → 使能 → 保持，并用一帧新状态确认 `err == 1`。失败重试，真故障先清。 |
+| `disconnect()` | `None` | 先失能（`disable_on_disconnect=False` 时跳过），再关闭总线。幂等且不抛异常。 |
+| `enable(retries=None)` | `EnableResult` | 完整初始化：失能 → MIT 模式 → 使能 → 保持，并用一帧新状态确认 `err == 1`。`ok`、`tries`、最后一次 `state` 都在结果里。失败重试，真故障先清。 |
 | `disable()` | `bool` | 失能，夹爪可被手动推动。 |
+| `stop()` | `None` | 急停：发一帧零力矩 MIT，**保持电机使能**，所以夹爪仍可被推动，下一条指令无需重新使能。未连接/未使能时为空操作。只发一帧；持续保持需在调用方循环里流式发送零增益帧。 |
 | `clear_fault()` | `bool` | 清除锁存的欠压/过流/过温故障并重新使能；清不掉抛 `HardwareError`。 |
 | `set_zero()` | `bool` | 通过 0xFE 把**当前编码器角度**记为零：先失能、再发、后重使能，并要求回读在 1e-3 rad 内。**不可逆**，会写电机 flash。 |
 | `calibrate(save=True)` | `CalibrationData` | 低刚度探测两端机械限位并更新 `config`；`save=True` 写入本通道默认路径。阻塞；夹爪会动。 |
-| `load_calibration(path=None)` | `bool` | 给了 `path` 就只读它，不回退；不给时依次找 `$LITEGRIP_CALIB`、本通道文件、出厂文件。全部读不到返回 `False`。 |
+| `load_calibration(path=None, template=None)` | `bool` | 给了 `path` 就只读它，不回退；不给时依次找 `$LITEGRIP_CALIB`、本通道文件、出厂文件。`template=`（`"normal"` / `"reverse"`）是已弃用的 1.x 选择器，且绝不回退；与 `path` 互斥。全部读不到返回 `False`。 |
+| `load_template(name)` | `bool` | 已弃用的 `load_calibration(template=name)` 别名。 |
 | `save_calibration(path=None)` | `str` | 保存当前标定，默认 `~/.litegrip/<channel>_calibration.json`，返回路径。 |
 | `default_calibration_path(channel="can0")` | `str` | 模块级函数，返回该默认路径。 |
 
 ### 运动
 
-所有运动都阻塞，并要求已连接、已使能、已标定。返回 `bool`：`True` 表示动作达到了
-目标；`False` 表示跑了但没达到（原因写日志）。
+所有运动都阻塞，并要求已连接、已使能、已标定。返回 `MoveResult` / `GraspResult` /
+`ReleaseResult`：`ok`（以及真值判断）为真表示动作达到了目标；为假表示跑了但没达到
+（原因写日志，失败标志在结果里）。
 
 | 方法 | 成功的含义 |
 | --- | --- |
@@ -124,7 +139,8 @@ Gripper(channel="can0", can_id=0x08, mst_id=0x18, motion_config=None)
 | `set_motor_angle(angle_rad, speed_mm_s=None)` | 同上，目标用电机弧度表示。 |
 | `follow_gripper_distance(distance_mm, kp=None, kd=None, dq=0.0, tau=0.0, force_feedback=None)` | 已发出一帧 MIT 跟随帧（遥操用，不走斜坡）。见[遥操](#遥操)。 |
 | `grasp(force_n=None, hold_s=0.0)` | 自适应闭合到堵转，然后按 `force_n × 0.1 Nm` 的纯力矩保持。靠近闭合限位时，交接前会做一次短验证性再夹；仍能移动则判为自由空间静摩擦死区并返回 `False`。`hold_s=0` 一直保到 `release()`、故障或 Ctrl+C。没咬住、越位护栏、堵转保护、保力中途通信失败均返回 `False`；接近段通信失败抛 `CommError`。 |
-| `release(clearance_mm=10.0)` | 线程安全：结束进行中的夹取，并从**声明的夹持点**再张开 `clearance_mm`，夹到标定张开限位。`grasp(hold_s=0)` 阻塞在另一线程时也能调用。急停卸力请用 `disable()`。 |
+| `release(clearance_mm=10.0)` | 线程安全：结束进行中的夹取，并从**声明的夹持点**再张开 `clearance_mm`，夹到标定张开限位。`grasp(hold_s=0)` 阻塞在另一线程时也能调用。零力矩保持用 `stop()`，切断力矩用 `disable()`。 |
+| `move_at_speed(target_mm, speed_mm_s=30.0, kp=None, kd=None)` | **已弃用**的 1.x 定位命令，返回 `MoveResult`。请改用 `set_gripper_distance()`（默认速度 50 mm/s，不是 30）。 |
 
 默认速度是 `MotionConfig.speed_mm_s`（50 mm/s）；任何速度参数传 `None` 都取它。
 

@@ -21,7 +21,7 @@ class GripperState:
     frame arrived is what :attr:`fresh`, :attr:`data_age_s` and
     :meth:`is_stale` report — a snapshot from a bus that said nothing is not a
     measurement, and it must not look like one.  Check them before trusting the
-    numbers; :meth:`Gripper.refresh_status` elicits a frame when the bus is
+    numbers; :meth:`LiteGrip.refresh_status` elicits a frame when the bus is
     idle.
     """
 
@@ -75,7 +75,7 @@ class GripperState:
 class GripperConfig:
     """Gripper configuration — tune these for your hardware.
 
-    A :class:`Gripper` loads a calibration into this object in its
+    A :class:`LiteGrip` loads a calibration into this object in its
     constructor, so the fields below describe the attached unit by default.
     """
 
@@ -102,7 +102,7 @@ class GripperConfig:
     calibrated: bool = False
 
     # Jaw travel (mm) — the caliper measurement of your gripper's travel.
-    # :meth:`Gripper.calibrate` derives ``rad_to_mm`` from it plus the probe
+    # :meth:`LiteGrip.calibrate` derives ``rad_to_mm`` from it plus the probe
     # inset, because the recorded extremes span that inset more than the jaws
     # actually open; see :class:`~litegrip.constants.GripperGeometry`.
     max_stroke_mm: float = GripperGeometry.JAW_TRAVEL_MM
@@ -128,6 +128,18 @@ class GripperConfig:
         is True.
         """
         return 1.0 if self.pos_closed_rad >= self.pos_open_rad else -1.0
+
+    @property
+    def mount(self) -> Optional[str]:
+        """``"normal"`` / ``"reverse"``, or ``None`` before calibration.
+
+        Derived from the limit ordering, exactly like :attr:`close_sign`; it
+        exists for 1.x compatibility (the ``mount=`` constructor argument and
+        the calibration templates).  New code should use :attr:`close_sign`.
+        """
+        if not self.calibrated:
+            return None
+        return "normal" if self.close_sign > 0 else "reverse"
 
 
 @dataclass

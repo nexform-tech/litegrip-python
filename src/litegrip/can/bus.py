@@ -29,7 +29,7 @@ class CanBus:
     """LiteGrip CAN communication client.
 
     Manages a single gripper motor (DM4310 by default) over SocketCAN.
-    Internal to the SDK; :class:`litegrip.Gripper` owns one.
+    Internal to the SDK; :class:`litegrip.LiteGrip` owns one.
 
     Typical usage::
 

@@ -4,7 +4,7 @@
 Read this when you want the one question "does this unit work?" answered on a
 bench — after wiring a gripper up, after a firmware or calibration change, or
 before trusting it in a program.  It drives **both ends of the travel** through
-the high-level SDK (``Gripper.open`` / ``Gripper.close``), so the lead cap and
+the high-level SDK (``LiteGrip.open`` / ``LiteGrip.close``), so the lead cap and
 the travel-leg stall guard are in play, and it prints what each move measured.
 Exit status is 0 only when every move succeeded.
 
@@ -39,7 +39,7 @@ _SRC = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
 if _SRC not in sys.path:
     sys.path.insert(0, _SRC)
 
-from litegrip import Gripper, LiteGripError  # noqa: E402
+from litegrip import LiteGrip, LiteGripError  # noqa: E402
 
 DEFAULT_SPEED_MM_S = 20.0
 # Above this the run is fast enough that the stop takes a real hit; warn only,
@@ -81,7 +81,7 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _print_calibration(g: Gripper) -> float:
+def _print_calibration(g: LiteGrip) -> float:
     """Print the geometry both moves will use, and return the open length."""
     cfg = g.config
     travel_mm = abs(cfg.pos_open_rad - cfg.pos_closed_rad) * cfg.rad_to_mm
@@ -119,7 +119,7 @@ def _confirm(args) -> bool:
     return True
 
 
-def _report(label: str, ok: bool, g: Gripper, before_mm: float) -> None:
+def _report(label: str, ok: bool, g: LiteGrip, before_mm: float) -> None:
     state = g.get_state()
     print(f"  {label}: {'ok' if ok else 'FAILED'}  "
           f"{before_mm:+.1f} -> {state.position_mm:+.1f} mm  "
@@ -145,7 +145,7 @@ def _run(args) -> int:
               f"the travel-leg stall guard needs time to notice an obstruction",
               file=sys.stderr)
 
-    g = Gripper(channel=args.channel, can_id=args.can_id, mst_id=args.mst_id)
+    g = LiteGrip(channel=args.channel, can_id=args.can_id, mst_id=args.mst_id)
     if args.calib is not None:
         g.load_calibration(args.calib)
     if not g.config.calibrated:

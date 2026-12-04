@@ -20,7 +20,7 @@ from unittest import mock
 
 import _sdkpath  # noqa: F401
 import litegrip.gripper as gripper_mod
-from litegrip import (CommandError, Gripper, GripperConfig, GripperGeometry,
+from litegrip import (CommandError, LiteGrip, GripperConfig, GripperGeometry,
                       MotionConfig, default_calibration_path)
 from litegrip.actions import _scale_from_travel
 from litegrip.gripper import _FACTORY_CALIB
@@ -100,7 +100,7 @@ class TestShippedCalibrationFile(unittest.TestCase):
         with tempfile.TemporaryDirectory() as home:
             with _patched_calib_env(home):
                 # can1 has no per-channel file; the factory file still loads.
-                g = Gripper("can1")
+                g = LiteGrip("can1")
         cfg = g.config
         self.assertTrue(cfg.calibrated)
         self.assertAlmostEqual(cfg.pos_closed_rad, self.FACTORY_CLOSED_RAD)
@@ -119,13 +119,13 @@ class TestPersistence(unittest.TestCase):
 
     def test_round_trip_preserves_direction(self):
         path = self._path()
-        g = Gripper("can0")
+        g = LiteGrip("can0")
         g.config.pos_closed_rad, g.config.pos_open_rad = POS_OPEN_RAD, POS_CLOSED_RAD
         g.config.rad_to_mm = 74.19
         g.config.calibrated = True
         g.save_calibration(path)
 
-        h = Gripper("can0")
+        h = LiteGrip("can0")
         self.assertTrue(h.load_calibration(path))
         self.assertAlmostEqual(h.config.pos_closed_rad, g.config.pos_closed_rad)
         self.assertAlmostEqual(h.config.pos_open_rad, g.config.pos_open_rad)
@@ -135,7 +135,7 @@ class TestPersistence(unittest.TestCase):
 
     def test_saved_file_records_calibrated_and_identity(self):
         path = self._path()
-        g = Gripper("can1", can_id=0x0A, mst_id=0x1A)
+        g = LiteGrip("can1", can_id=0x0A, mst_id=0x1A)
         g.save_calibration(path)
         with open(path) as f:
             data = json.load(f)
@@ -153,7 +153,7 @@ class TestPersistence(unittest.TestCase):
                      "work_stroke_mm": 80.0}, self.dir)
         with open(path) as f:
             self.assertNotIn("calibrated", json.load(f))
-        g = Gripper("can0")
+        g = LiteGrip("can0")
         self.assertTrue(g.load_calibration(path))
         self.assertTrue(g.config.calibrated)
 
@@ -162,7 +162,7 @@ class TestPersistence(unittest.TestCase):
                             "max_position_rad": -1.5, "rad_to_mm": 74.8},
                            self.dir)
         warnings = _capture_warnings(
-            lambda: Gripper("can0").load_calibration(path))
+            lambda: LiteGrip("can0").load_calibration(path))
         self.assertTrue(any("channel" in m for m in warnings), warnings)
 
     def test_matching_channel_is_silent(self):
@@ -170,20 +170,20 @@ class TestPersistence(unittest.TestCase):
                             "max_position_rad": -1.5, "rad_to_mm": 74.8},
                            self.dir)
         self.assertEqual(
-            _capture_warnings(lambda: Gripper("can0").load_calibration(path)),
+            _capture_warnings(lambda: LiteGrip("can0").load_calibration(path)),
             [])
 
     def test_missing_required_key_raises(self):
         path = _write_json({"zero_position_rad": 0.1}, self.dir)
         with self.assertRaises(CommandError):
-            Gripper("can0").load_calibration(path)
+            LiteGrip("can0").load_calibration(path)
 
     def test_non_finite_values_are_refused(self):
         path = _write_json({"zero_position_rad": 0.1,
                             "max_position_rad": -1.5,
                             "rad_to_mm": float("nan")}, self.dir)
         with self.assertRaises(CommandError):
-            Gripper("can0").load_calibration(path)
+            LiteGrip("can0").load_calibration(path)
 
 
 @contextlib.contextmanager
@@ -308,7 +308,7 @@ class TestPerChannelPaths(unittest.TestCase):
             "zero_position_rad": 0.114, "max_position_rad": -1.491,
             "rad_to_mm": 74.8})
         with _patched_calib_env(self.dir):
-            g = Gripper("can0")
+            g = LiteGrip("can0")
         self.assertAlmostEqual(g.config.pos_closed_rad, 0.114)
         self.assertAlmostEqual(g.config.rad_to_mm, 74.8)
 
@@ -323,13 +323,13 @@ class TestPerChannelPaths(unittest.TestCase):
             "rad_to_mm": 74.8})
         with _patched_calib_env(self.dir):
             with mock.patch.dict(os.environ, {"LITEGRIP_CALIB": env_path}):
-                g = Gripper("can0")
+                g = LiteGrip("can0")
         self.assertAlmostEqual(g.config.pos_closed_rad, 0.2)
         self.assertAlmostEqual(g.config.rad_to_mm, 70.0)
 
     def test_no_channel_file_falls_back_to_the_factory(self):
         with _patched_calib_env(self.dir):
-            g = Gripper("can1")
+            g = LiteGrip("can1")
         with open(_FACTORY_CALIB) as f:
             factory = json.load(f)
         self.assertTrue(g.config.calibrated)
@@ -339,7 +339,7 @@ class TestPerChannelPaths(unittest.TestCase):
 
     def test_no_readable_file_returns_false(self):
         with _patched_calib_env(self.dir):
-            g = Gripper("can0")
+            g = LiteGrip("can0")
             with mock.patch.object(gripper_mod, "_FACTORY_CALIB",
                                    os.path.join(self.dir, "missing.json")):
                 warnings = _capture_warnings(lambda: g.load_calibration())
@@ -354,7 +354,7 @@ class TestPerChannelPaths(unittest.TestCase):
                             "zero_position_rad": 0.114,
                             "max_position_rad": -1.491, "rad_to_mm": 63.42})
         with _patched_calib_env(self.dir):
-            g = Gripper("can0")
+            g = LiteGrip("can0")
             with open(_FACTORY_CALIB) as f:
                 factory = json.load(f)
             self.assertAlmostEqual(g.config.rad_to_mm, factory["rad_to_mm"])
@@ -368,7 +368,7 @@ class TestPerChannelPaths(unittest.TestCase):
             "zero_position_rad": 0.1, "max_position_rad": -1.5,
             "rad_to_mm": 74.8})
         with _patched_calib_env(self.dir):
-            g = Gripper("can0")
+            g = LiteGrip("can0")
             warnings = _capture_warnings(lambda: g.load_calibration(path))
             self.assertTrue(any("channel" in m for m in warnings), warnings)
             self.assertTrue(g.config.calibrated)
@@ -454,19 +454,19 @@ class TestMasterId(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.dir, True)
 
     def test_default_is_0x18(self):
-        g = Gripper("can1")
+        g = LiteGrip("can1")
         self.assertEqual(g.mst_id, 0x18)
 
     def test_explicit_master_id_survives_auto_load(self):
         with open(_FACTORY_CALIB) as f:
             factory_declares = json.load(f).get("mst_id")
-        g = Gripper("can1", mst_id=0x1A)
+        g = LiteGrip("can1", mst_id=0x1A)
         self.assertEqual(g.mst_id, 0x1A)
         self.assertNotEqual(g.mst_id, factory_declares)
 
     def test_saving_records_the_identity(self):
         path = os.path.join(self.dir, "calib.json")
-        g = Gripper("can1", can_id=0x0A, mst_id=0x1A)
+        g = LiteGrip("can1", can_id=0x0A, mst_id=0x1A)
         g.save_calibration(path)
         with open(path) as f:
             data = json.load(f)

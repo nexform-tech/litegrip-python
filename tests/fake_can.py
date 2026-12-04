@@ -24,7 +24,7 @@ import time
 from typing import List, Optional
 
 import _sdkpath  # noqa: F401  (把 src/ 插进 sys.path)
-from litegrip import Gripper, MotionConfig
+from litegrip import LiteGrip, MotionConfig
 
 # 用户真机上跑出来的标定值（正装：rad 增大 = 闭合）
 POS_CLOSED_RAD = 0.104334
@@ -202,7 +202,7 @@ class FakeMotor:
 
 
 class FakeCanBus:
-    """鸭子类型的 ``CanBus`` —— 只实现 ``Gripper`` 会调到的那几个方法。"""
+    """鸭子类型的 ``CanBus`` —— 只实现 ``LiteGrip`` 会调到的那几个方法。"""
 
     def __init__(self, pos: float = 0.0, block_rad: Optional[float] = None,
                  sticky_rad: float = 0.0, err: int = 1,
@@ -412,7 +412,7 @@ def make_gripper(
     speed_cap_rad_s: Optional[float] = None,
     freeze_position_while_idle: bool = False,
 ):
-    """造一个「已连接、已使能、已标定」的 Gripper，底层换成 :class:`FakeCanBus`。
+    """造一个「已连接、已使能、已标定」的 LiteGrip，底层换成 :class:`FakeCanBus`。
 
     默认用用户真机标定值（``POS_CLOSED_RAD`` / ``POS_OPEN_RAD`` / ``RAD_TO_MM``），
     ``sleep_fn`` 置空 —— 整条斜坡瞬间跑完。
@@ -444,7 +444,7 @@ def make_gripper(
     Returns:
         ``(gripper, fake_can)``
     """
-    g = Gripper("vcan0", can_id=0x08)
+    g = LiteGrip("vcan0", can_id=0x08)
     cfg = g.config
     if reverse:
         cfg.pos_closed_rad, cfg.pos_open_rad = POS_OPEN_RAD, POS_CLOSED_RAD

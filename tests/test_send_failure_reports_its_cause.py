@@ -11,7 +11,7 @@
 这个文件钉住新契约，三段分开验：
 
 - ``CanBus.control_mit`` 把原因留在 ``last_send_error``（发成功就清空）；
-- ``Gripper._send_mit_frame`` 原样带上去，不连/没使能时自己给出那一条；
+- ``LiteGrip._send_mit_frame`` 原样带上去，不连/没使能时自己给出那一条；
 - ``GripperActions._emit`` 按错误表抛 ``NotInitializedError`` / ``CommError``，
   并且**下层没给原因时不替它猜一个**。
 
