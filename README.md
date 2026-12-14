@@ -722,7 +722,3 @@ The test suite is hardware-free: it drives the engine through a kinematic fake C
 ```bash
 python3 -m unittest discover -s tests -t tests -v
 ```
-
-## License
-
-Copyright © 2026 NEXFORM ROBOTICS. Licensed under the [Apache License 2.0](https://github.com/nexform-tech/litegrip-python/blob/main/LICENSE).

@@ -633,7 +633,3 @@ logger 挂个 handler 就能看到，注意即使不挂 handler，告警也会�
 ```bash
 python3 -m unittest discover -s tests -t tests -v
 ```
-
-## 许可证
-
-Copyright © 2026 NEXFORM ROBOTICS. Licensed under the [Apache License 2.0](LICENSE).
