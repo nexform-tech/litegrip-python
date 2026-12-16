@@ -556,6 +556,20 @@ def rad_to_openness(position_rad: float, cfg: Any) -> float:
     return _clamp01(position_mm / stroke)
 
 
+def rad_to_opening_rad(position_rad: float, cfg: Any) -> float:
+    """Motor angle -> calibrated opening in radians, closed = 0.
+
+    The raw motor angle is per-unit (a closed gripper sits at
+    ``pos_closed_rad``, which is not zero), so it is meaningless to a dataset
+    or another machine.  Subtracting the closed limit and applying
+    ``close_sign`` gives an opening whose zero is the closed jaw and whose
+    positive direction is opening, for either mounting.  The scale is the
+    calibrated travel in radians: ``opening_rad / travel_rad`` is
+    :func:`rad_to_openness`.
+    """
+    return (float(cfg.pos_closed_rad) - float(position_rad)) * float(cfg.close_sign)
+
+
 def openness_to_rad(openness: float, cfg: Any) -> float:
     """Normalised opening in ``[0, 1]`` -> motor angle.
 
@@ -858,6 +872,31 @@ class GripperTeleop:
         self._last_position_mm = 0.0
         self._last_force_n = 0.0
         self._last_frame_ts = 0.0
+        #: The loop's own read of the jaws, sampled every cycle while it runs.
+        #: ``_meas_rad`` is the raw motor angle; ``_meas_open_rad`` is that angle
+        #: as a calibrated opening (closed = 0, open positive), the quantity a
+        #: recorder can store as the gripper position.  The slave tracks its own
+        #: encoder — the leader's frame values above are **not** a measurement
+        #: of the follower.  ``_meas_age_s`` is the age of the status frame the
+        #: readings came from (``None`` before the first one).
+        self._meas_rad: Optional[float] = None
+        self._meas_open_rad: Optional[float] = None
+        self._meas_age_s: Optional[float] = None
+        #: The continuous target the loop is commanding, in the same two forms.
+        #: Slave: the mapped leader opening.  Master: the angle it holds at.
+        self._target_rad: Optional[float] = None
+        self._target_open_rad: Optional[float] = None
+        #: Local monotonic receive time and sequence number of the newest frame
+        #: the slave followed.  A recorder pairs these with the target and
+        #: measurement so a repeated ``teleop_status()`` read is distinguishable
+        #: from a new frame.  On the master they describe the newest frame it
+        #: published.  ``None``/``0`` before the first frame.
+        self._frame_rx_s: Optional[float] = None
+        self._frame_seq = 0
+        #: The gripper's own ``error_code`` as last read: ``1`` enabled,
+        #: ``0`` disabled, anything else a fault.  Reported raw so a recorder
+        #: keeps the code rather than only the first formatted fault string.
+        self._error_code = 0
         #: Explicit "have we ever received a frame" flag.  The watchdog only
         #: applies after the first frame, and this must not be inferred from a
         #: ``0.0`` timestamp — see the ``LatestSlot`` note in the design spec.
@@ -998,6 +1037,10 @@ class GripperTeleop:
         if self._mode == "slave" and self._ever_received:
             age_ms = (self._time_fn() - self._last_frame_ts) * 1000.0
         matching = getattr(self._tp, "matching", None)
+
+        def _r(value: Optional[float]) -> Optional[float]:
+            return None if value is None else round(float(value), 6)
+
         return {
             "active": self._running,
             "mode": self._mode,
@@ -1010,6 +1053,27 @@ class GripperTeleop:
             # or (slave) the leader's values from the followed frame.
             "position_mm": round(self._last_position_mm, 4),
             "force_n": round(self._last_force_n, 4),
+            # The loop's own reading of the jaws, independent of the frame.
+            # ``meas_rad`` is the raw motor angle; ``meas_open_rad`` is the
+            # calibrated opening (closed = 0, open positive) a recorder stores.
+            # On the slave these are the follower's encoder, not the leader's
+            # frame values reported under ``position_mm``/``openness`` above.
+            "meas_rad": _r(self._meas_rad),
+            "meas_open_rad": _r(self._meas_open_rad),
+            "meas_age_ms": (None if self._meas_age_s is None
+                            else round(float(self._meas_age_s) * 1000.0, 1)),
+            # The continuous target the loop commands, in both forms.
+            "target_rad": _r(self._target_rad),
+            "target_open_rad": _r(self._target_open_rad),
+            # Local monotonic receive time and sequence number of the newest
+            # followed frame (master: the newest published frame).  The time is
+            # on this process's clock, so a recorder can pair it with its own
+            # monotonic timestamps; ``frame_seq`` advances once per frame.
+            "frame_rx_s": _r(self._frame_rx_s),
+            "frame_seq": self._frame_seq,
+            # The gripper's own error_code: 1 enabled, 0 disabled, else a fault.
+            "error_code": self._error_code,
+            "enabled": self._error_code == 1,
             "loop_hz": round(self._loop_hz, 1),
             # Slave only: the leader velocity last fed forward, in rad/s.
             "dq_cmd": round(self._dq_cmd, 4),
@@ -1094,18 +1158,25 @@ class GripperTeleop:
                 # While the gate is shut it is a *hold* at the current angle —
                 # a zero-torque frame there would make the jaws hand-movable,
                 # which is the very thing the gate exists to prevent.
+                cfg = self._g.config
+                q_hold = clamp_to_calibrated(cfg, state.position_rad)
+                # The leader's own reading and hold target, for status callers.
+                self._meas_rad = float(state.position_rad)
+                self._meas_open_rad = rad_to_opening_rad(state.position_rad, cfg)
+                self._meas_age_s = getattr(state, "data_age_s", None)
+                self._error_code = int(getattr(state, "error_code", 0) or 0)
+                self._target_rad = q_hold
+                self._target_open_rad = rad_to_opening_rad(q_hold, cfg)
                 try:
                     if self._relaxed():
                         tau, damping = self._master_feedback()
                         self._send(0.0, 0.0, damping, tau=tau, quiet=True)
                     else:
-                        self._send(clamp_to_calibrated(
-                            self._g.config, state.position_rad),
-                            self._resolve_kp(), self._resolve_kd())
+                        self._send(q_hold, self._resolve_kp(), self._resolve_kd())
                 except Exception:  # noqa: BLE001
                     log.exception("[master] CAN error; loop exiting")
                     break
-                openness = rad_to_openness(state.position_rad, self._g.config)
+                openness = rad_to_openness(state.position_rad, cfg)
                 if not all(math.isfinite(v) for v in
                            (openness, state.position_mm, state.force_n)):
                     # Bad reading: publish nothing.  The follower's watchdog then
@@ -1116,13 +1187,16 @@ class GripperTeleop:
                     self._last_openness = openness
                     self._last_position_mm = float(state.position_mm)
                     self._last_force_n = float(state.force_n)
+                    sent_ts = self._time_fn()
                     try:
                         self._tp.pub(self._topic, encode_frame(
                             openness, state.position_mm, state.force_n,
-                            self._time_fn()))
+                            sent_ts))
                     except Exception as e:  # noqa: BLE001
                         log.debug("[master] publish failed: %s", e)
                     self._frames += 1
+                    self._frame_seq = self._frames
+                    self._frame_rx_s = sent_ts
                 self._sleep_rest(t0)
         finally:
             log.info("[master] loop exited (%d frames sent)", self._frames)
@@ -1158,6 +1232,8 @@ class GripperTeleop:
                 q_cmd = clamp_to_calibrated(
                     cfg, openness_to_rad(_clamp01(first[0]), cfg))
                 self._last_frame_ts = self._time_fn()
+                self._frame_rx_s = self._last_frame_ts
+                self._frame_seq = self._frames
                 self._ever_received = True
                 self._last_openness = _clamp01(first[0])
                 self._last_position_mm = float(first[1])
@@ -1199,8 +1275,10 @@ class GripperTeleop:
                             self._last_position_mm = float(_mm)
                             self._last_force_n = float(_force)
                             self._last_frame_ts = rx_ts
+                            self._frame_rx_s = rx_ts
                             self._ever_received = True
                             self._frames += 1
+                            self._frame_seq = self._frames
                             self._stale = False
                 elif (self._ever_received
                       and (self._time_fn() - self._last_frame_ts) > self._watchdog_s):
@@ -1212,6 +1290,8 @@ class GripperTeleop:
                 # Always send — including while stale.  The frame both holds
                 # the position and keeps the motor from self-locking.
                 q_cmd = clamp_to_calibrated(cfg, q_cmd)
+                self._target_rad = q_cmd
+                self._target_open_rad = rad_to_opening_rad(q_cmd, cfg)
                 self._dq_cmd = dq_cmd
                 try:
                     # Read the state first: this cycle's send is decided from
@@ -1219,6 +1299,12 @@ class GripperTeleop:
                     # fault check always did, so the guard costs no extra traffic
                     # and runs at the loop rate.
                     state = self._g.get_state(wait=False)
+                    # The follower's own encoder reading — the measurement a
+                    # recorder stores, never the leader's frame values.
+                    self._meas_rad = float(state.position_rad)
+                    self._meas_open_rad = rad_to_opening_rad(state.position_rad, cfg)
+                    self._meas_age_s = getattr(state, "data_age_s", None)
+                    self._error_code = int(getattr(state, "error_code", 0) or 0)
                     self._note_grip_fault(state)
                     self._publish_feedback(state)
                     self._update_torque_guard(state)
