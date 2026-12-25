@@ -726,15 +726,11 @@ Every script below is runnable from the repository root and prints what it measu
 The test suite is hardware-free: it drives the engine through a kinematic fake CAN in
 `tests/fake_can.py` and the slcan transport through a fake `pyserial`, so it runs anywhere
 without a gripper, serial port or CAN interface. It contains both stdlib `unittest` cases
-and `pytest` cases; `pytest` runs them all:
+and `pytest` cases. Install `pytest` first — even `unittest` discovery imports the
+pytest-style test modules:
 
 ```bash
 python3 -m pip install pytest
-python3 -m pytest -q
-```
-
-The stdlib-only subset still runs with:
-
-```bash
-python3 -m unittest discover -s tests -t tests -v
+python3 -m pytest -q                                # all tests
+python3 -m unittest discover -s tests -t tests -v   # unittest subset
 ```

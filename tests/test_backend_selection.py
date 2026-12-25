@@ -166,8 +166,20 @@ def test_empty_serial_port_is_rejected(channel, fake_serial):
     assert "缺少端口名" in str(ctx.value)
     with pytest.raises(ValueError):
         SlcanTransport(channel)
-    with pytest.raises(ValueError):
+    with pytest.raises(ConnectError) as ctx2:
         _make_transport(channel, can_bus.TransportMode.CAN)
+    assert "缺少端口名" in str(ctx2.value)
+
+
+@pytest.mark.parametrize("factory", [
+    lambda: LiteGripCAN("slcan:"),
+    lambda: LiteGrip("slcan:"),
+])
+def test_connect_empty_serial_port_is_connect_error(fake_serial, factory):
+    with pytest.raises(ConnectError) as ctx:
+        factory().connect()
+    assert "缺少端口名" in str(ctx.value)
+    assert fake_serial.instances == []
 
 
 # ── 工厂选择 ─────────────────────────────────────────────────────────────

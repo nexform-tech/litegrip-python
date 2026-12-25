@@ -61,13 +61,17 @@ jobs:
           python3 -c "import json; json.load(open('.markdownlint.json'))"
           echo "repository standards OK"
 
+      # unittest discovery imports every test module, including the pytest-style
+      # slcan/backend tests, so pytest must be installed before this step even
+      # though unittest only executes the unittest.TestCase subset.
+      - name: Install pytest
+        run: python3 -m pip install --upgrade pytest
+
       - name: Run unit tests
         run: python3 -m unittest discover -s tests -t tests -v
 
       - name: Run pytest suite
-        run: |
-          python3 -m pip install --upgrade pytest
-          python3 -m pytest -q
+        run: python3 -m pytest -q
 
       # The release workflow only builds after a merge to the default branch, by
       # which point the tag and the GitHub release already exist — a build that
@@ -87,6 +91,11 @@ jobs:
         with:
           python-version: "3.14"
 
+      - name: Install pytest on 3.14
+        run: |
+          python3 -VV
+          python3 -m pip install --upgrade pytest
+
       - name: Run unit tests on 3.14
         run: |
           python3 -VV
@@ -95,5 +104,4 @@ jobs:
       - name: Run pytest suite on 3.14
         run: |
           python3 -VV
-          python3 -m pip install --upgrade pytest
           python3 -m pytest -q

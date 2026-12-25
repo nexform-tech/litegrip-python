@@ -41,7 +41,11 @@ def _make_transport(channel: str,
     """Build the transport for *channel*: serial (slcan) or SocketCAN."""
     if is_serial_channel(channel):
         check_channel_mode(channel, mode == TransportMode.CANFD)
-        return SlcanTransport(channel)
+        try:
+            return SlcanTransport(channel)
+        except ValueError as e:
+            # A malformed serial channel is a connect failure like any other.
+            raise ConnectError(str(e)) from e
     return CanTransport(channel, mode)
 
 

@@ -629,15 +629,11 @@ logger 挂个 handler 就能看到，注意即使不挂 handler，告警也会�
 
 测试套件不依赖硬件：它让引擎跑在 `tests/fake_can.py` 里的运动学假 CAN 上，slcan 串口
 transport 则跑在假的 `pyserial` 上，所以在任何没有夹爪、串口或 CAN 接口的地方都能跑。
-测试同时包含标准库 `unittest` 用例和 `pytest` 用例；用 `pytest` 可以一次跑完：
+测试同时包含标准库 `unittest` 用例和 `pytest` 用例。请先装 `pytest` —— 即使只跑
+`unittest` discovery，导入阶段也会 import 这些 pytest 风格的测试模块：
 
 ```bash
 python3 -m pip install pytest
-python3 -m pytest -q
-```
-
-只跑标准库那部分也可以用：
-
-```bash
-python3 -m unittest discover -s tests -t tests -v
+python3 -m pytest -q                                # 全部测试
+python3 -m unittest discover -s tests -t tests -v   # unittest 子集
 ```
