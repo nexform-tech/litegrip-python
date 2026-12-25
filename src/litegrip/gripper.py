@@ -26,6 +26,7 @@ from __future__ import annotations
 import logging
 import math
 import os as _os
+import re
 import select as _select_mod
 import sys
 import threading
@@ -158,18 +159,37 @@ def _scale_from_travel(config: GripperConfig, travel_rad: float) -> float:
             / travel_rad)
 
 
+def _calib_channel_key(channel: str) -> str:
+    """A channel string → the filename-safe key used in ``~/.litegrip``.
+
+    ``can0`` / ``can1`` are already safe and keep their historical names.
+    Serial channels are device paths (``/dev/ttyACM1``, ``slcan:/dev/ttyACM1``,
+    ``\\\\.\\COM10``); every character outside ``[A-Za-z0-9._-]`` becomes
+    ``_``, so the key is always a single path component under ``~/.litegrip``.
+    """
+    key = re.sub(r"[^A-Za-z0-9._-]", "_",
+                 channel.replace("slcan:", "").strip())
+    return key or "channel"
+
+
 def default_calib_path(channel: str = DefaultParams.CAN_CHANNEL) -> str:
     """Where a calibration for *channel* is saved, and how to name it back.
 
     One gripper per channel, one file per channel —
-    ``~/.litegrip/<channel>_calibration.json``.  A single shared file let two
-    grippers on one machine (``can0`` / ``can1``, both at CAN ID 0x08)
-    overwrite each other's direction and travel.
+    ``~/.litegrip/<key>_calibration.json``, where ``<key>`` is the channel
+    made filename-safe (:func:`_calib_channel_key`).  A single shared file let
+    two grippers on one machine (``can0`` / ``can1``, both at CAN ID 0x08)
+    overwrite each other's direction and travel.  ``can0`` / ``can1`` / ``COM5``
+    keep their names; a serial path like ``/dev/ttyACM1`` becomes
+    ``_dev_ttyACM1`` (``slcan:/dev/ttyACM1`` names the same port, so the same
+    file), and a path separator can never escape ``~/.litegrip``.
 
     This is :meth:`LiteGrip.save_calibration`'s destination.  It is *not* what
     a no-argument :meth:`LiteGrip.load_calibration` reads: that reads the
     factory file alone.  Feed the saved path back explicitly, or set
-    ``LITEGRIP_CALIB`` to it.
+    ``LITEGRIP_CALIB`` to it.  On Windows, a COM number can change when the
+    board is replugged, which changes the default path — pass ``path=`` or
+    set ``LITEGRIP_CALIB`` when the calibration must follow the device.
 
     ``LITEGRIP_CALIB``, when set, overrides this with one explicit path for
     every channel.  ``HOME`` and the env var are read per call, so a caller
@@ -178,8 +198,9 @@ def default_calib_path(channel: str = DefaultParams.CAN_CHANNEL) -> str:
     env = _os.environ.get("LITEGRIP_CALIB")
     if env:
         return env
+    key = _calib_channel_key(channel)
     return _os.path.join(_os.path.expanduser("~"), ".litegrip",
-                         f"{channel}_calibration.json")
+                         f"{key}_calibration.json")
 
 
 def list_templates() -> List[str]:
@@ -231,11 +252,12 @@ def _ignored_calib_files(channel: str) -> List[str]:
     directory = _os.path.join(_os.path.expanduser("~"), ".litegrip")
     if not _os.path.isdir(directory):
         return []
+    key = _calib_channel_key(channel)
     ignored = []
     for name in sorted(_os.listdir(directory)):
         if not name.endswith(".json"):
             continue
-        if name == _os.path.basename(_LEGACY_CALIB_PATH) or name.startswith(f"{channel}_"):
+        if name == _os.path.basename(_LEGACY_CALIB_PATH) or name.startswith(f"{key}_"):
             ignored.append(_os.path.join(directory, name))
     return ignored
 

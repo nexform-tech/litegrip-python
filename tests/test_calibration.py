@@ -593,6 +593,95 @@ class TestPerChannelPaths(unittest.TestCase):
             self.assertAlmostEqual(g.config.close_sign, 1.0)
 
 
+class TestCalibPathSanitization(unittest.TestCase):
+    """串口通道名不能直接拼进文件名：``/dev/ttyACM1`` 会多出目录分隔符。"""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def _expected(self, filename):
+        return os.path.join(self.dir, ".litegrip", filename)
+
+    def test_can_channel_names_are_unchanged(self):
+        with _patched_calib_env(self.dir):
+            self.assertEqual(default_calib_path("can0"),
+                             self._expected("can0_calibration.json"))
+            self.assertEqual(default_calib_path("can1"),
+                             self._expected("can1_calibration.json"))
+
+    def test_unix_serial_path_stays_inside_the_calibration_directory(self):
+        with _patched_calib_env(self.dir):
+            path = default_calib_path("/dev/ttyACM1")
+            self.assertEqual(os.path.dirname(path),
+                             os.path.join(self.dir, ".litegrip"))
+            self.assertEqual(os.path.basename(path),
+                             "_dev_ttyACM1_calibration.json")
+            self.assertNotIn(os.sep, os.path.basename(path))
+
+    def test_slcan_prefixed_serial_path_is_safe_and_matches_the_bare_path(self):
+        """``slcan:/dev/ttyACM1`` 与 ``/dev/ttyACM1`` 是同一个口 —— 同一个文件。"""
+        with _patched_calib_env(self.dir):
+            prefixed = default_calib_path("slcan:/dev/ttyACM1")
+            bare = default_calib_path("/dev/ttyACM1")
+            self.assertEqual(prefixed, bare)
+            self.assertEqual(os.path.dirname(prefixed),
+                             os.path.join(self.dir, ".litegrip"))
+            self.assertEqual(os.path.basename(prefixed),
+                             "_dev_ttyACM1_calibration.json")
+
+    def test_windows_com_port_names_stay_unchanged_and_safe(self):
+        with _patched_calib_env(self.dir):
+            self.assertEqual(default_calib_path("COM5"),
+                             self._expected("COM5_calibration.json"))
+            self.assertEqual(default_calib_path("slcan:COM10"),
+                             self._expected("COM10_calibration.json"))
+            path = default_calib_path(r"\\.\COM10")
+            self.assertEqual(os.path.dirname(path),
+                             os.path.join(self.dir, ".litegrip"))
+            self.assertNotIn("\\", os.path.basename(path))
+
+    def test_traversal_characters_cannot_escape_the_calibration_directory(self):
+        with _patched_calib_env(self.dir):
+            path = default_calib_path("../escape")
+            self.assertEqual(os.path.dirname(path),
+                             os.path.join(self.dir, ".litegrip"))
+            self.assertEqual(os.path.basename(path),
+                             ".._escape_calibration.json")
+
+    def test_empty_channel_falls_back_to_a_usable_filename(self):
+        with _patched_calib_env(self.dir):
+            self.assertEqual(default_calib_path(""),
+                             self._expected("channel_calibration.json"))
+            self.assertEqual(default_calib_path("   "),
+                             self._expected("channel_calibration.json"))
+
+    def test_env_override_still_wins_for_a_serial_channel(self):
+        with _patched_calib_env(self.dir):
+            with mock.patch.dict(os.environ, {"LITEGRIP_CALIB": "/tmp/x.json"}):
+                self.assertEqual(default_calib_path("/dev/ttyACM1"),
+                                 "/tmp/x.json")
+
+    def test_no_arg_save_for_a_serial_channel_lands_in_its_flat_file(self):
+        with _patched_calib_env(self.dir):
+            g = LiteGrip("/dev/ttyACM1")
+            g.load_template("reverse")
+            written = g.save_calibration()
+            self.assertEqual(written,
+                             self._expected("_dev_ttyACM1_calibration.json"))
+            self.assertTrue(os.path.exists(written))
+
+    def test_serial_channel_local_file_is_named_when_passed_over(self):
+        """保存出的串口标定文件必须能被「未读」告警认出来并点名。"""
+        with _patched_calib_env(self.dir):
+            g = LiteGrip("slcan:/dev/ttyACM1")
+            g.load_template("reverse")
+            written = g.save_calibration()
+            warnings = _capture_warnings(
+                lambda: LiteGrip("slcan:/dev/ttyACM1").load_calibration())
+            self.assertTrue(any(written in m for m in warnings), warnings)
+
+
 class TestCalibrateCommandLeadIsBounded(unittest.TestCase):
     """探测指令只能领先实测位置一步 —— 这是力矩有界的前提。
 
