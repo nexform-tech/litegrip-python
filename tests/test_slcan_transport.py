@@ -53,6 +53,8 @@ class FakeSerial:
         self.write_error = None
         self.write_returns = None
         self.chunk_size = None
+        self.write_timeout = kwargs.get("write_timeout")
+        self.write_timeouts = []
 
     # ── pyserial 接口 ──────────────────────────────────────────────────
     @property
@@ -74,6 +76,7 @@ class FakeSerial:
             raise self.write_error
         data = bytes(data)
         self.writes.append(data)
+        self.write_timeouts.append(self.write_timeout)
         # 模拟固件：收到命令就按 owner.replies 把回包塞进 RX。
         self._reply_to_commands(data)
         if self.write_returns is not None:
@@ -180,6 +183,7 @@ def test_missing_pyserial_raises_actionable_import_error(monkeypatch):
     message = str(ctx.value)
     assert "pyserial" in message
     assert 'pip install "litegrip-python[serial]"' in message
+    assert 'pip install "pyserial>=3.5"' in message
 
 
 # ── open / 握手 ──────────────────────────────────────────────────────────
@@ -236,6 +240,53 @@ def test_open_bel_on_O_names_can0_occupancy_and_down_hint(fake_serial):
     assert t.recv() is None
     with pytest.raises(RuntimeError):
         t.send(0x08, b"\x01")
+
+
+def test_open_discards_stale_frames_before_each_handshake_reply(fake_serial):
+    fake_serial.replies = {
+        b"C\r": b"t08A20102\r\r",
+        b"S8\r": b"t08A20102\r\r",
+        b"O\r": b"t08A20102\r\r",
+    }
+
+    t = SlcanTransport("COM5")
+    t.open()
+
+    assert t.is_open is True
+    ser = fake_serial.instances[-1]
+    assert ser.writes == [b"C\r", b"S8\r", b"O\r"]
+    assert len(ser.rx) == 0  # all stale frames + replies were consumed
+
+
+def test_open_discards_stale_frame_before_bel_on_O(fake_serial):
+    fake_serial.replies[b"O\r"] = b"t08A20102\r\a"
+
+    t = SlcanTransport("COM5")
+    with pytest.raises(ConnectError) as ctx:
+        t.open()
+
+    message = str(ctx.value)
+    assert "can0" in message
+    assert "down" in message
+    assert t.is_open is False
+    assert fake_serial.instances[-1].closed is True
+
+
+def test_open_handshake_noise_cannot_bypass_deadline(fake_serial, monkeypatch):
+    monkeypatch.setattr(slcan_mod, "_HANDSHAKE_TIMEOUT_S", 0.02)
+    # 连续没有 CR/BEL 的噪声：必须先撞截止时间，而不是跟着噪声无限循环。
+    fake_serial.replies[b"C\r"] = b"x" * 100_000
+
+    started = time.monotonic()
+    t = SlcanTransport("COM5")
+    with pytest.raises(ConnectError) as ctx:
+        t.open()
+    elapsed = time.monotonic() - started
+
+    assert "超时" in str(ctx.value)
+    assert elapsed < 1.0
+    assert t.is_open is False
+    assert fake_serial.instances[-1].closed is True
 
 
 def test_open_handshake_times_out_raises_connect_error(fake_serial, monkeypatch):
@@ -336,6 +387,18 @@ def test_send_multi_repeats_the_frame_and_sleeps(fake_serial, monkeypatch):
     assert sleeps == [0.002] * 3
 
 
+def test_send_honors_timeout_and_restores_open_write_timeout(fake_serial):
+    t, ser = opened(fake_serial)
+    ser.writes.clear()
+    ser.write_timeouts.clear()
+
+    t.send(0x08, b"\x01\x02", timeout=0.05)
+
+    assert ser.writes == [b"t00820102\r"]
+    assert ser.write_timeouts == [0.05]
+    assert ser.write_timeout == 0.5
+
+
 # ── recv / 解析 ───────────────────────────────────────────────────────────
 
 def test_recv_parses_standard_frame(fake_serial):
@@ -419,6 +482,28 @@ def test_recv_ignores_bel_before_a_frame(fake_serial):
 
     assert frame is not None
     assert frame.data == b"\x01\x02"
+
+
+def test_recv_resyncs_to_frame_after_garbage_prefix(fake_serial):
+    t, ser = opened(fake_serial)
+    ser.feed(b"junk-t08A20102\r")
+
+    frame = t.recv()
+
+    assert frame is not None
+    assert (frame.can_id, frame.data) == (0x08A, b"\x01\x02")
+
+
+def test_recv_resyncs_when_a_half_frame_merges_with_the_next_frame(fake_serial):
+    t, ser = opened(fake_serial)
+    ser.feed(b"t08A2")             # 半帧残留在行缓冲里
+    assert t.recv() is None
+    ser.feed(b"t01820304\r")      # 下一帧没有前导 CR，直接拼在后面
+
+    frame = t.recv()
+
+    assert frame is not None
+    assert (frame.can_id, frame.data) == (0x018, b"\x03\x04")
 
 
 def test_recv_zero_timeout_returns_none_when_idle(fake_serial):
@@ -511,9 +596,14 @@ def test_id_filter_set_before_open_is_kept(fake_serial):
 
 def test_drain_discards_pending_frames_and_partial_line(fake_serial):
     t, ser = opened(fake_serial)
-    ser.feed(b"t08A20102\rt08A20304\rt08A")
+    # 先把半帧读进内部行缓冲 _rx_buf；再留一条完整帧在串口待读区。
+    ser.feed(b"t08A2")
+    assert t.recv() is None
+    assert bytes(t._rx_buf) == b"t08A2"
+    ser.feed(b"t08A20304\r")
 
     t.drain()
+    assert t._rx_buf == bytearray()
     assert len(ser.rx) == 0
 
     ser.feed(b"t0182AABB\r")
@@ -534,6 +624,18 @@ def test_close_sends_C_and_closes_handle(fake_serial):
     assert t.recv() is None
     with pytest.raises(RuntimeError):
         t.send(0x08, b"\x01")
+
+
+def test_close_consumes_stale_line_and_C_ack_before_closing(fake_serial):
+    t, ser = opened(fake_serial)
+    ser.feed(b"t08A20102\r")  # 升级前遗留的旧帧回包
+
+    t.close()
+
+    assert ser.writes[-1] == b"C\r"
+    assert len(ser.rx) == 0     # 旧帧与 C 的 ack 都被有界读掉
+    assert ser.closed is True
+    assert t.is_open is False
 
 
 def test_close_still_closes_when_sending_C_fails(fake_serial):
