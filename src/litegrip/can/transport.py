@@ -72,6 +72,26 @@ def _iface_mtu(sock: socket.socket, iface: str) -> Optional[int]:
         return None
 
 
+
+
+_SIOCGIFFLAGS = 0x8913
+_IFF_UP = 0x1
+
+
+def _iface_is_up(sock: socket.socket, iface: str) -> Optional[bool]:
+    """Return True/False for IFF_UP, or None when it cannot be determined."""
+    if fcntl is None:
+        return None
+    try:
+        ifr = struct.pack("16sH", iface.encode("utf-8")[:15], 0)
+        ifr = ifr.ljust(_IFREQ_SIZE, b"\x00")
+        res = fcntl.ioctl(sock.fileno(), _SIOCGIFFLAGS, ifr)
+        flags = struct.unpack("16sH", res[:18])[1]
+        return bool(flags & _IFF_UP)
+    except (OSError, AttributeError, SystemError, ValueError):
+        return None
+
+
 class CanMode(IntEnum):
     """CAN interface mode."""
     CAN = 0
@@ -181,6 +201,11 @@ class CanTransport:
                 socket.if_nametoindex(self._channel)  # verify interface exists
             except OSError as e:
                 raise OSError(f"CAN interface '{self._channel}' not found: {e}")
+
+            if _iface_is_up(sock, self._channel) is False:
+                raise OSError(
+                    f"CAN interface '{self._channel}' is down; "
+                    f"run `ip link set {self._channel} up`")
 
             sock.bind((self._channel,))
             sock.setblocking(False)

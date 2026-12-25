@@ -203,8 +203,6 @@ class TestTheEngineRaisesTheTypeTheErrorTableNames(unittest.TestCase):
         self.assertNotIn("未连接或未使能", message)
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestStopAndDisableReportFailure(unittest.TestCase):
@@ -258,3 +256,7 @@ class TestClearFaultDoesNotClaimEnabled(unittest.TestCase):
         fake.clear_fault = clear_without_enable
         self.assertFalse(g.clear_fault())
         self.assertFalse(g.is_enabled)
+
+
+if __name__ == "__main__":
+    unittest.main()

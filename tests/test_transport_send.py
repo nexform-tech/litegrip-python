@@ -109,8 +109,6 @@ class TestSendContract(unittest.TestCase):
         self.assertIn("not sent", "\n".join(caught.output))
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestSocketCanPlatformAndBindFailure(unittest.TestCase):
@@ -169,3 +167,7 @@ class TestSocketCanPlatformAndBindFailure(unittest.TestCase):
         self.assertEqual(len(created), 1)
         self.assertTrue(created[0].closed)
         self.assertFalse(t.is_open)
+
+
+if __name__ == "__main__":
+    unittest.main()

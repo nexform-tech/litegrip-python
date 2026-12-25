@@ -114,7 +114,8 @@ _LEGACY_CALIB_PATH = _os.path.join(
 # keep working.  It is NOT read by load_calibration() any more: a no-argument
 # load reads the factory file alone, and everything on this machine has to be
 # asked for by name (``path=`` or ``LITEGRIP_CALIB``).
-DEFAULT_CALIB = _os.environ.get("LITEGRIP_CALIB", _LEGACY_CALIB_PATH)
+_ENV_CALIB = (_os.environ.get("LITEGRIP_CALIB") or "").strip()
+DEFAULT_CALIB = _ENV_CALIB or _LEGACY_CALIB_PATH
 
 
 from .models import (
@@ -370,14 +371,36 @@ def _validate_calibration_data(data, source: str) -> dict:
     def req_float(key: str) -> float:
         if key not in data:
             raise CommandError(f"标定文件 {source} 缺少必需字段 {key!r}")
-        try:
-            value = float(data[key])
-        except (TypeError, ValueError) as exc:
+        raw = data[key]
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
             raise CommandError(
-                f"标定文件 {source} 的 {key!r} 不是数值：{data[key]!r}") from exc
+                f"标定文件 {source} 的 {key!r} 不是数值：{raw!r}")
+        try:
+            value = float(raw)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise CommandError(
+                f"标定文件 {source} 的 {key!r} 不是数值：{raw!r}") from exc
         if not math.isfinite(value):
             raise CommandError(
-                f"标定文件 {source} 的 {key!r} 不是有限数：{data[key]!r}")
+                f"标定文件 {source} 的 {key!r} 不是有限数：{raw!r}")
+        return value
+
+    def opt_float(key: str) -> float:
+        raw = data[key]
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            raise CommandError(
+                f"标定文件 {source} 的 {key!r} 不是数值：{raw!r}")
+        try:
+            value = float(raw)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise CommandError(
+                f"标定文件 {source} 的 {key!r} 不是数值：{raw!r}") from exc
+        if not math.isfinite(value):
+            raise CommandError(
+                f"标定文件 {source} 的 {key!r} 不是有限数：{raw!r}")
+        if value < 0:
+            raise CommandError(
+                f"标定文件 {source} 的 {key!r} 不能为负：{raw!r}")
         return value
 
     pos_closed = req_float("zero_position_rad")
@@ -394,47 +417,53 @@ def _validate_calibration_data(data, source: str) -> dict:
     optional: dict = {}
     for key in ("kp", "kd", "grasp_torque_threshold", "work_stroke_mm"):
         if key in data:
-            try:
-                value = float(data[key])
-            except (TypeError, ValueError) as exc:
-                raise CommandError(
-                    f"标定文件 {source} 的 {key!r} 不是数值：{data[key]!r}"
-                ) from exc
-            if not math.isfinite(value):
-                raise CommandError(
-                    f"标定文件 {source} 的 {key!r} 不是有限数：{data[key]!r}")
-            optional[key] = value
+            optional[key] = opt_float(key)
 
     if "channel" in data:
         if not isinstance(data["channel"], str):
             raise CommandError(
                 f"标定文件 {source} 的 'channel' 必须是字符串")
-        optional["can_channel"] = data["channel"]
     if "canfd_mode" in data:
+        if not isinstance(data["canfd_mode"], bool):
+            raise CommandError(
+                f"标定文件 {source} 的 'canfd_mode' 必须是布尔值")
         optional["canfd_mode"] = data["canfd_mode"]
+
+    if "calibrated" in data and not isinstance(data["calibrated"], bool):
+        raise CommandError(
+            f"标定文件 {source} 的 'calibrated' 必须是布尔值")
+    calibrated = data.get("calibrated", True)
 
     can_id = None
     mst_id = None
-    for key, bucket in (("can_id", "can_id"), ("mst_id", "mst_id")):
-        if key in data:
-            try:
-                value = int(data[key])
-            except (TypeError, ValueError) as exc:
-                raise CommandError(
-                    f"标定文件 {source} 的 {key!r} 不是整数：{data[key]!r}"
-                ) from exc
-            optional[bucket] = value
-            if value:
-                if key == "can_id":
-                    can_id = value
-                else:
-                    mst_id = value
+    for key in ("can_id", "mst_id"):
+        if key not in data:
+            continue
+        raw = data[key]
+        if isinstance(raw, bool):
+            raise CommandError(
+                f"标定文件 {source} 的 {key!r} 不是整数：{raw!r}")
+        if isinstance(raw, int):
+            value = raw
+        elif isinstance(raw, float) and math.isfinite(raw) and raw.is_integer():
+            value = int(raw)
+        else:
+            raise CommandError(
+                f"标定文件 {source} 的 {key!r} 不是整数：{raw!r}")
+        if not 0 <= value <= 0x7FF:
+            raise CommandError(
+                f"标定文件 {source} 的 {key!r} 超出范围 0..0x7FF：{raw!r}")
+        if value:
+            if key == "can_id":
+                can_id = value
+            else:
+                mst_id = value
 
     return {
         "pos_closed_rad": pos_closed,
         "pos_open_rad": pos_open,
         "rad_to_mm": rad_to_mm,
-        "calibrated": bool(data.get("calibrated", True)),
+        "calibrated": calibrated,
         "optional": optional,
         "can_id": can_id,
         "mst_id": mst_id,
@@ -550,6 +579,13 @@ class LiteGrip:
         # thread shares with the caller (send/poll/get_state).  A no-op for the
         # single-threaded use this SDK assumed before teleop existed.
         self._io_lock = threading.RLock()
+        # Serialize connect/disconnect lifecycle transitions; distinct from
+        # _io_lock so a long-running action's I/O cannot deadlock teardown.
+        self._life_lock = threading.RLock()
+        # Monotonic stop generation: request_stop() increments it so long
+        # operations (enable retries / write_zero / calibration) can abort
+        # without latching a permanent stop flag on later operations.
+        self._abort_gen = 0
         self._teleop: Optional["GripperTeleop"] = None
         # Transport teleop_start built itself (as opposed to one the caller
         # injected), so teleop_stop knows what it is allowed to close.
@@ -642,6 +678,20 @@ class LiteGrip:
     # Connection
     # ═══════════════════════════════════════════════════════════════════
 
+    def request_stop(self) -> None:
+        """Ask an in-flight long operation (enable/write_zero/calibrate) to abort.
+
+        This does not send any CAN frame; callers (e.g. the tool's stop
+        button) should also call :meth:`stop` / :meth:`disable`.  A new
+        operation starts with the current generation, so a stop never latches
+        permanently.
+        """
+        self._abort_gen += 1
+
+    def _abort_check(self, gen: int) -> None:
+        if self._abort_gen != gen:
+            raise HardwareError("已按停止/释放中止")
+
     def connect(self) -> bool:
         """Open CAN bus and register the gripper motor.
 
@@ -649,45 +699,50 @@ class LiteGrip:
         Any failure after the transport was opened (including Ctrl-C) releases
         it before re-raising, so the serial port / SLCAN owner are not leaked.
         """
-        if self._connected:
-            return True
+        with self._life_lock:
+            if self._connected:
+                return True
 
-        check_channel_mode(self._channel, self._canfd_mode)
+            check_channel_mode(self._channel, self._canfd_mode)
 
-        try:
-            self._can = LiteGripCAN(
-                channel=self._channel,
-                canfd_mode=self._canfd_mode,  # serial → classic CAN only
-            )
-            self._can.connect()
+            can = None
+            try:
+                can = LiteGripCAN(
+                    channel=self._channel,
+                    canfd_mode=self._canfd_mode,  # serial → classic CAN only
+                )
+                can.connect()
 
-            # Register motor; mst_id=None triggers auto-detect
-            actual_mst = self._can.register_gripper(
-                can_id=self._can_id,
-                mst_id=self._mst_id,
-                motor_type=self._motor_type,
-            )
-            if self._mst_id is None:
-                self._mst_id = actual_mst
+                # Register motor; mst_id=None triggers auto-detect
+                actual_mst = can.register_gripper(
+                    can_id=self._can_id,
+                    mst_id=self._mst_id,
+                    motor_type=self._motor_type,
+                )
+                if self._mst_id is None:
+                    self._mst_id = actual_mst
 
-            self._connected = True
-            self._status_flags = GripperStatus.NONE
-            log.info("LiteGrip connected: %s", self)
-            return True
-        except BaseException as e:
-            if self._can is not None:
-                try:
-                    self._can.disconnect(disable=False)
-                except Exception:
-                    pass
+                self._can = can
+                self._connected = True
+                self._status_flags = GripperStatus.NONE
+                log.info("LiteGrip connected: %s", self)
+                return True
+            except BaseException as e:
                 self._can = None
-            self._connected = False
-            # BaseException (Ctrl-C, SystemExit, ...) and our own typed
-            # errors keep their original type; ordinary failures are wrapped.
-            if not isinstance(e, Exception) or isinstance(
-                    e, (ConnectError, ImportError)):
-                raise
-            raise ConnectError(f"连接失败: {e}") from e
+                if can is not None:
+                    try:
+                        can.disconnect(disable=False)
+                    except BaseException:
+                        pass
+                self._connected = False
+                self._enabled = False
+                self._status_flags = GripperStatus.NONE
+                # BaseException (Ctrl-C, SystemExit, ...) and our own typed
+                # errors keep their original type; ordinary failures are wrapped.
+                if not isinstance(e, Exception) or isinstance(
+                        e, (ConnectError, ImportError)):
+                    raise
+                raise ConnectError(f"连接失败: {e}") from e
 
     def disconnect(self) -> None:
         """Close the CAN transport.
@@ -695,31 +750,49 @@ class LiteGrip:
         Sends a disable command first unless :attr:`disable_on_disconnect`
         is ``False`` (in which case the motor stays enabled).
         """
-        if not self._connected:
-            return
+        with self._life_lock:
+            if not self._connected and self._can is None:
+                return
 
-        if self._teleop is not None:
-            self.teleop_stop()
-        self._close_teleop_pub()
-        # A recording left running would keep sampling a bus that is about to
-        # close, and a replay would keep commanding one.  stop() also leaves the
-        # gripper holding rather than slack.
-        if self._trajectory_recorder is not None:
-            self._trajectory_recorder.stop()
-            self._release_session("record")
-            self._trajectory_recorder = None
-        if self._trajectory_player is not None:
-            self._trajectory_player.stop()
-            self._release_session("play")
-            self._trajectory_player = None
-
-        if self._can:
-            self._can.disconnect(disable=self._disable_on_disconnect)
-            self._can = None
-
-        self._connected = False
-        self._enabled = False
-        self._status_flags = GripperStatus.NONE
+            can = self._can
+            pending: Optional[BaseException] = None
+            try:
+                if self._connected:
+                    if self._teleop is not None:
+                        self.teleop_stop()
+                    self._close_teleop_pub()
+                    # A recording left running would keep sampling a bus that is
+                    # about to close, and a replay would keep commanding one.
+                    # stop() also leaves the gripper holding rather than slack.
+                    if self._trajectory_recorder is not None:
+                        self._trajectory_recorder.stop()
+                        self._release_session("record")
+                        self._trajectory_recorder = None
+                    if self._trajectory_player is not None:
+                        self._trajectory_player.stop()
+                        self._release_session("play")
+                        self._trajectory_player = None
+            except BaseException as exc:
+                pending = exc
+            finally:
+                self._can = None
+                try:
+                    if can is not None:
+                        try:
+                            can.disconnect(
+                                disable=self._disable_on_disconnect)
+                        except BaseException as close_exc:
+                            if pending is None:
+                                pending = close_exc
+                            elif isinstance(close_exc, Exception):
+                                log.warning(
+                                    "disconnect: 关闭链路出错: %s", close_exc)
+                finally:
+                    self._connected = False
+                    self._enabled = False
+                    self._status_flags = GripperStatus.NONE
+            if pending is not None:
+                raise pending
 
     # ═══════════════════════════════════════════════════════════════════
     # Enable / disable / fault
@@ -748,7 +821,7 @@ class LiteGrip:
             self._status_flags &= ~GripperStatus.ENABLED
         return result
 
-    def _enable_once(self) -> bool:
+    def _enable_once(self, abort_check=None) -> bool:
         """One ``enable`` attempt: full init (disable → MIT → enable →
         feedback).  No retry, no state-frame verification — that is
         :meth:`actions.enable` / :meth:`enable`'s job.
@@ -757,13 +830,29 @@ class LiteGrip:
             HardwareError: the motor did not end up enabled.
         """
         self._check_connected()
+        if abort_check is not None and abort_check():
+            raise HardwareError("已按停止/释放中止")
 
         err = self.get_error()
+        if abort_check is not None and abort_check():
+            raise HardwareError("已按停止/释放中止")
         if err not in (0, 1):
             self.clear_fault()
+        if abort_check is not None and abort_check():
+            raise HardwareError("已按停止/释放中止")
 
         try:
-            self._enabled = self._can.initialize()
+            can = self._can
+            if can is None:
+                raise NotInitializedError("未连接")
+            try:
+                self._enabled = can.initialize(abort_check=abort_check)
+            except TypeError as exc:
+                # Duck-typed fakes / older LiteGripCAN may not accept the new
+                # keyword; only retry for that exact signature mismatch.
+                if abort_check is None and "abort_check" not in str(exc):
+                    raise
+                self._enabled = can.initialize()
             if self._enabled:
                 self._status_flags |= GripperStatus.ENABLED
             return self._enabled
@@ -779,13 +868,14 @@ class LiteGrip:
     def _disable_once(self) -> bool:
         """Send a single disable command and clear the enabled flags."""
         self._check_connected()
+        can = self._can
+        self._enabled = False
+        self._status_flags &= ~GripperStatus.ENABLED
+        if can is None:
+            return False
         try:
-            result = self._can.disable()
-            self._enabled = False
-            self._status_flags &= ~GripperStatus.ENABLED
-            return result
+            return can.disable()
         except Exception:
-            self._enabled = False
             return False
 
     def clear_fault(self) -> bool:
@@ -795,18 +885,23 @@ class LiteGrip:
         Retries up to *FAULT_CLEAR_RETRIES* times.
         """
         self._check_connected()
-        if self._can is None:
+        can = self._can
+        if can is None:
             return False
 
-        cleared = self._can.clear_fault()
+        cleared = can.clear_fault()
         if not cleared:
-            err = self._can.get_error()
+            self._enabled = False
+            self._status_flags &= ~GripperStatus.ENABLED
+            err = can.get_error()
             raise HardwareError(
                 f"故障清除失败: {describe_error(err)} (错误码 0x{err:X})",
                 error_code=err,
             )
-        err = self._can.get_error()
+        err = can.get_error()
         if err != 1:
+            self._enabled = False
+            self._status_flags &= ~GripperStatus.ENABLED
             log.warning("故障清除后回读未使能（err=%d），不标记为已使能", err)
             return False
         self._enabled = True
@@ -824,13 +919,18 @@ class LiteGrip:
             not connected/enabled or the send failed (the reason is kept in
             :attr:`last_send_error` when available).
         """
-        if self._can is None or not self._enabled:
+        can = self._can
+        if can is None:
+            self._last_send_error = self._not_connected_error()
             return False
-        sent = self._can.control_mit(q_target=0, kp=0, kd=0)
+        if not self._enabled:
+            self._last_send_error = self._not_enabled_error()
+            return False
+        sent = can.control_mit(q_target=0, kp=0, kd=0)
         if sent:
             self._last_send_error = None
         else:
-            self._last_send_error = getattr(self._can, "last_send_error", None)
+            self._last_send_error = getattr(can, "last_send_error", None)
         return bool(sent)
 
     def send_mit_frame(
@@ -1326,18 +1426,24 @@ class LiteGrip:
             The absolute path the calibration was written to.
         """
         import json
+        import tempfile
         if path is None:
             path = default_calib_path(self._channel)
+        shipped = [_FACTORY_CALIB] + list(CALIB_TEMPLATES.values())
+        if any(_same_path(path, p) for p in shipped):
+            raise CommandError(
+                f"拒绝覆盖随包标定文件 {path}；请用 path= 指向用户标定文件"
+                "（例如 default_calib_path()），出厂标定只读。")
         data = {
             "channel": self._channel,
             "can_id": self._can_id,
             # Only stamp mst_id when it is actually known.  Writing a falsy 0
-            # would pin auto-detection: load_calibration would then install a
+            # would pin auto-detection: load_calibration would then install an
             # RX filter of 0x000, every reply from the motor would be dropped,
             # and enable() would fail after a long retry loop.  Omitting it
             # keeps the value "unknown", which connect() reads as auto-detect.
-            "canfd_mode": self._canfd_mode or False,
-            "calibrated": True,
+            "canfd_mode": bool(self._canfd_mode or False),
+            "calibrated": bool(self._config.calibrated),
             # Which of zero/max is numerically larger is what carries the
             # mounting direction; there is no separate field for it.
             "zero_position_rad": self._config.pos_closed_rad,
@@ -1352,11 +1458,40 @@ class LiteGrip:
         }
         if self._mst_id:
             data["mst_id"] = self._mst_id
-        parent = _os.path.dirname(path)
+        # Validate all values (types/ranges/finite) BEFORE touching the file;
+        # this also rejects NaN/Inf and non-JSON types such as Decimal.
+        _validate_calibration_data(data, str(path))
+        for key in ("zero_position_rad", "max_position_rad", "rad_to_mm",
+                    "travel_range_rad", "work_stroke_mm", "kp", "kd",
+                    "grasp_torque_threshold"):
+            data[key] = float(data[key])
+        data["can_id"] = int(data["can_id"])
+        if "mst_id" in data:
+            data["mst_id"] = int(data["mst_id"])
+        parent = _os.path.dirname(_os.path.abspath(path))
         if parent:
             _os.makedirs(parent, exist_ok=True)
-        with open(path, "w") as f:
-            json.dump(data, f, indent=2)
+        tmp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                    mode="w", encoding="utf-8", dir=parent or ".",
+                    prefix=f".{_os.path.basename(path)}.", suffix=".tmp",
+                    delete=False) as tf:
+                tmp_path = tf.name
+                json.dump(data, tf, indent=2, allow_nan=False)
+                tf.flush()
+                try:
+                    _os.fsync(tf.fileno())
+                except OSError:
+                    pass
+            _os.replace(tmp_path, path)
+            tmp_path = None
+        finally:
+            if tmp_path is not None:
+                try:
+                    _os.unlink(tmp_path)
+                except OSError:
+                    pass
         log.info("Calibration saved to %s", path)
         env = (_os.environ.get("LITEGRIP_CALIB") or "").strip()
         if env and _same_path(env, path):
@@ -1461,13 +1596,22 @@ class LiteGrip:
                 source_kind = "factory"
                 report_ignored_local = True
 
-        chosen = None
+        _MISSING = object()
+        chosen = _MISSING
         loaded_from = ""
         for idx, src in enumerate(sources):
             is_primary = idx == 0
             try:
                 with open(src, "r") as f:
                     candidate = json.load(f)
+            except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+                if strict or source_kind in ("path", "template"):
+                    raise CommandError(
+                        f"标定文件 {src} 不是合法 JSON：{exc}") from exc
+                if explicit_source:
+                    log.warning("无法读取标定文件 %s：%s", src, exc)
+                    return False
+                continue
             except (OSError, ValueError) as exc:
                 if strict:
                     raise CommandError(
@@ -1501,7 +1645,7 @@ class LiteGrip:
         if report_ignored_local:
             _warn_ignored_local_calibrations(self._channel)
 
-        if chosen is None:
+        if chosen is _MISSING:
             if strict:
                 raise CommandError(
                     f"标定模板 {template!r} 读不出来（{sources[0]}）。不作出厂"
@@ -1537,11 +1681,14 @@ class LiteGrip:
                         "确认没有指错文件。", source_label, file_channel,
                         self._channel)
 
-        updates = parsed["optional"]
-        if instance_is_serial:
-            # The factory file declares channel: can0, but a serial instance
-            # must keep its actual port (also when a factory file omits key).
-            updates["can_channel"] = self._channel
+        updates = dict(parsed["optional"])
+        # config.can_channel must always name the channel this instance is
+        # actually driving (a mismatched file only warned above).
+        updates["can_channel"] = self._channel
+        if self._can is not None:
+            # Identity/mode of an already-open link cannot change underneath
+            # its registered motor/filter; keep what connect() established.
+            updates.pop("canfd_mode", None)
 
         # Commit only after every field has been validated and converted, so
         # a malformed file leaves config and identity untouched.
@@ -1551,10 +1698,20 @@ class LiteGrip:
         for attr, value in updates.items():
             setattr(self._config, attr, value)
         self._config.calibrated = parsed["calibrated"]
-        if parsed["can_id"] is not None:
-            self._can_id = parsed["can_id"]
-        if parsed["mst_id"] is not None:
-            self._mst_id = parsed["mst_id"]
+        if self._can is None:
+            if parsed["can_id"] is not None:
+                self._can_id = parsed["can_id"]
+                self._config.can_id = parsed["can_id"]
+            if parsed["mst_id"] is not None:
+                self._mst_id = parsed["mst_id"]
+                self._config.mst_id = parsed["mst_id"]
+        else:
+            if (parsed["can_id"] not in (None, self._can_id)
+                    or parsed["mst_id"] not in (None, self._mst_id)):
+                log.warning(
+                    "标定文件 %s 的 can_id/mst_id 与已连接链路 (%s/%s) 不同 —— "
+                    "已连接后不改变注册身份；若需更换 ID 请先断开或改文件后再连接。",
+                    loaded_from, self._can_id, self._mst_id)
 
         s = self._config.close_sign
         log.info("Calibration loaded from %s: range=%.1f mm，方向=%s",
@@ -1813,30 +1970,46 @@ class LiteGrip:
         """
         self._check_connected()
         self._check_enabled()
-        if self._can is None:
+        can = self._can
+        if can is None:
             raise HardwareError("未连接")
+        gen = self._abort_gen
 
         # 1. Limp at the current angle, so the jaws stay exactly where the
         #    operator put them, then read the pose we are about to zero.
-        before = self._can.get_position()
-        self._can.control_mit_stream(q_target=before, kp=0.0, kd=0.0,
-                                     duration_s=0.3)
-        self._can.update_state(timeout_s=0.3)
-        before = self._can.get_position()
+        before = can.get_position()
+        can.control_mit_stream(q_target=before, kp=0.0, kd=0.0,
+                               duration_s=0.3)
+        self._abort_check(gen)
+        can.update_state(timeout_s=0.3)
+        before = can.get_position()
+        self._abort_check(gen)
 
         # 2. A DM motor ignores 0xFE while enabled — disable first.
         self.disable()
         time.sleep(0.02)
-        if not self._can.set_zero():
+        self._abort_check(gen)
+        if not can.set_zero():
             raise HardwareError("0xFE 未能发送（未连接或未注册）")
         time.sleep(0.05)
+        self._abort_check(gen)
 
         # 3. Re-enable, force fresh frames, read the new zero back.
-        self.enable()
-        self._can.control_mit_stream(q_target=0.0, kp=0.0, kd=0.0,
-                                     duration_s=0.2)
-        self._can.update_state(timeout_s=0.3)
-        after = self._can.get_position()
+        try:
+            self.enable()
+            self._abort_check(gen)
+            can.control_mit_stream(q_target=0.0, kp=0.0, kd=0.0,
+                                   duration_s=0.2)
+            self._abort_check(gen)
+            can.update_state(timeout_s=0.3)
+        except BaseException:
+            # A stop during/after re-enable must not leave the motor enabled.
+            try:
+                self.disable()
+            except Exception:
+                pass
+            raise
+        after = can.get_position()
         return WriteZeroResult(before_rad=before, after_rad=after)
 
     # ═══════════════════════════════════════════════════════════════════
@@ -2170,9 +2343,11 @@ class LiteGrip:
             raise NotInitializedError("未连接")
 
         s = self._config.close_sign
+        gen = self._abort_gen
         init_pos = self._can.get_position()
         self._can.update_state(timeout_s=0.1)
         init_pos = self._can.get_position()
+        self._abort_check(gen)
         print(f"标定开始  初始位置: {init_pos:.4f} rad  "
               f"（方向：闭合时 rad {'增大' if s > 0 else '减小'}）")
 
@@ -2186,6 +2361,7 @@ class LiteGrip:
             stall = 0
 
             for i in range(max_iter):
+                self._abort_check(gen)
                 # Re-derive the command from the *measured* position each cycle.
                 # Accumulating a running target (``target += sign * step_rad``)
                 # lets the command lead grow without bound once the stop is
@@ -2232,6 +2408,7 @@ class LiteGrip:
             current = self._can.get_position()
             sign = 1.0 if target >= current else -1.0
             for _ in range(max_iter):        # same cap as the probe
+                self._abort_check(gen)
                 if abs(target - current) <= step_rad:
                     return
                 self._can.control_mit_stream(
@@ -2281,6 +2458,7 @@ class LiteGrip:
             calibration_time=datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         )
 
+        self._abort_check(gen)
         # Update config
         self._config.pos_closed_rad = result.zero_position
         self._config.pos_open_rad = result.max_position

@@ -29,7 +29,7 @@ pip install litegrip-python
 ```bash
 git clone https://github.com/nexform-tech/litegrip-python.git
 cd litegrip-python
-python3 -m pip install .
+python3 -m pip install ".[serial]"
 ```
 
 也可以完全不安装，直接把 `PYTHONPATH` 指向源码树：
@@ -37,6 +37,8 @@ python3 -m pip install .
 ```bash
 PYTHONPATH=/path/to/litegrip-python/src python3 your_script.py
 ```
+
+（`PYTHONPATH` 方式用串口通道时需自行 `pip install "pyserial>=3.5"`。）
 
 基础安装没有运行时依赖，覆盖 Linux SocketCAN（`can0`）。串口（slcan）通道如 `/dev/ttyACM1`
 或 `COM5` 需要可选的 `serial` 依赖（`pyserial>=3.5`）：
@@ -60,11 +62,15 @@ sudo ip link set can0 up
 
 ### 串口（slcan）—— Linux 与 Windows
 
-串口通道（`/dev/ttyACM1`、`COM5`、`slcan:/dev/ttyACM1`）不需要拉起步骤：打开时先发一个单独的回车
-（清掉上次崩溃会话留下的半行），再用 `V` 探测并等待有效的 `Vhhss` 版本回包完成同步，然后向板子发
-`C`、`S8`（1 Mbit/s）和 `O`；关闭时发 `C` 释放总线。握手失败也会尽力补发 `C`。这个口是标准 USB CDC ACM，免驱 ——
-Linux 用 `cdc_acm`，Windows 10/11 用 `usbser.sys` —— 不需要 gs_usb、libusb、Zadig，也不需要
-内核 slcan 模块。Linux 上当前用户要有设备节点权限（`dialout` 组）。
+串口通道（`/dev/ttyACM1`、`COM5`、`slcan:/dev/ttyACM1`）不需要拉起步骤。打开时先发 `x\r`：`x` 让上次崩溃
+会话残留的“完整但缺 CR”帧无法通过固件行校验（裸 CR 会把它执行掉）并清行；再用 `V` 等待有效的 `Vhhss`
+版本回包，随后发 `C`（中止残留传输并清空固件 TX ring）、`S8`（1 Mbit/s）和 `O`；关闭时发 `C` 释放总线。
+若首个 `V` 因旧 TX ring 满或 `0x25` 参数保存停顿 ~1.9 s 而丢失，握手会用 `C` 清 ring 后再发一次 `V` 恢复；
+`O` 在固件启动/保存参数期间会重试约 2.5 s。握手失败也会尽力补发 `C`。`x\r` 会被固件回 BEL 并使 `srx`
+每次打开 +1，这是有意的重同步，不是故障。这个口是标准 USB CDC ACM，免驱 —— Linux 用 `cdc_acm`，
+Windows 10/11 用 `usbser.sys` —— 不需要 gs_usb、libusb、Zadig，也不需要内核 slcan 模块。夹爪 CDC 接口需要
+固件 **≥ 1.17.0**；更旧固件没有 interface 3（`MI_03`），Linux 上继续用 `can0`。Linux 上当前用户要有
+设备节点权限（`dialout` 组）。
 
 **用夹爪口，不要用机械臂口。** 同一块板子会暴露两个 CDC 串口：
 
@@ -85,12 +91,15 @@ Linux 的 `/dev/ttyACM*` 序号取决于枚举顺序；请按 USB 接口号识�
 **同一时刻只有一个总线入口。** gs_usb（`can0`）和串口是进入同一条 CAN 总线的两个入口，固件只
 把所有权给其中一个：
 
-- `can0` 已 up 时，串口的 `O` 会被拒（BEL），`connect()` 抛 `ConnectError` 提示 `can0` 可能正被
-  占用 —— 先 `sudo ip link set can0 down` 再重试。NetworkManager 或开机脚本可能在你不知情时把
+- `can0` 已 up 时，串口的 `O` 会被拒（BEL）；`open()` 在固件启动或保存参数期间会重试约 2.5 s，
+  之后抛 `ConnectError` 并列出可能原因（can0 被占用、固件仍在启动、或正在执行 0x25 保存）——
+  Linux 上先检查 `sudo ip link set can0 down` 再重试。NetworkManager 或开机脚本可能在你不知情时把
   `can0` 拉起来。
 - 串口通道打开期间，`sudo ip link set can0 up` 会失败。
-- 进程没关闭（没发 `C`）就退出时，串口会一直占着总线，直到下一次串口打开（握手清行后会发
-  `C`）或重新插拔。
+- 进程没关闭（没发 `C`）就退出时，串口会一直占着总线，直到下一次串口打开（握手会先发 `x\r`，
+  再发 `C` 清 ring）或重新插拔。
+- 串口占用总线期间，机械臂会以 `ERR{0x25,0x06}` 拒绝参数保存（单 bank Flash 擦写会停顿 CPU 约
+  1.9 s）；先关闭夹爪串口 / 发 `C` 释放，再保存。
 
 **`python-can` 走 slcan。** 如果在同一个口上用 `python-can`，必须传固定波特率 —— 固件只接受
 `S8`（1 Mbit/s），其它速率一律回 BEL 拒绝：
@@ -667,7 +676,7 @@ logger 挂个 handler 就能看到，注意即使不挂 handler，告警也会�
 | --- | --- |
 | `CommandError` 里提到标定 | 这个通道还没加载标定。调 `load_calibration()`。 |
 | `ConnectError`，或者始终没有状态帧 | SocketCAN 上：`can0` 没起来，或者波特率不是 1 Mbit/s（见第 2 节）。串口上：端口选错，或者 `can0` 占着总线 —— 见下面的串口行。 |
-| 串口通道抛 `ConnectError`，提示 `can0` 被占用（BEL） | `can0` 已 up 并占着总线；固件同一时刻只允许一个入口。先 `sudo ip link set can0 down` 再重连。 |
+| 串口通道抛 `ConnectError` 且接收 BEL（总线忙） | 另一个入口占着总线：Linux 先 `sudo ip link set can0 down`；若板子刚启动或正在执行 `0x25` 参数保存，等待约 2 s 后重试（并关闭/重开以发送 `C`）。Windows 上确认选的是夹爪 CDC 口（interface 3 / `MI_03`），等待约 2 s 再试。 |
 | `ConnectError`：串口不可用 / 打不开 | 端口选错（臂 CDC 是 interface 1 / `MI_01`，夹爪 CDC 是 interface 3 / `MI_03`）；或者没有 `/dev/ttyACM*` 权限（把用户加进 `dialout` 组）。 |
 | `ImportError` 提到 pyserial | 通道是串口，但没装可选依赖。运行 `pip install "litegrip-python[serial]"`。 |
 | `enable()` 抛 `HardwareError` | 电机始终没报 `err == 1`。先查供电，再 `clear_fault()`。 |

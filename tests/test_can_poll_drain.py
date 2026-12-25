@@ -147,8 +147,6 @@ class TestDrainIsBounded(unittest.TestCase):
                          "未排空的帧没有留给下一次 poll")
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestDetectMstIdValidatesCanId(unittest.TestCase):
@@ -159,3 +157,7 @@ class TestDetectMstIdValidatesCanId(unittest.TestCase):
             with self.subTest(bad=bad):
                 with self.assertRaises(ValueError):
                     controller._detect_mst_id(bad)
+
+
+if __name__ == "__main__":
+    unittest.main()

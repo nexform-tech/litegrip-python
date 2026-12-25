@@ -127,6 +127,17 @@ class _FakeSerialModule:
         self.module = module
 
 
+@pytest.fixture(autouse=True)
+def _isolate_calib_env(monkeypatch, tmp_path):
+    """Never read the developer's ~/.litegrip or LITEGRIP_CALIB."""
+    for key in ("HOME", "USERPROFILE", "HOMEDRIVE", "HOMEPATH",
+                "LITEGRIP_CALIB"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    yield
+
+
 @pytest.fixture
 def fake_serial(monkeypatch):
     fake = _FakeSerialModule()

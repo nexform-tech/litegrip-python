@@ -30,7 +30,7 @@ Or install from a checkout:
 ```bash
 git clone https://github.com/nexform-tech/litegrip-python.git
 cd litegrip-python
-python3 -m pip install .
+python3 -m pip install ".[serial]"
 ```
 
 Or skip the install and point `PYTHONPATH` at the source tree:
@@ -38,6 +38,8 @@ Or skip the install and point `PYTHONPATH` at the source tree:
 ```bash
 PYTHONPATH=/path/to/litegrip-python/src python3 your_script.py
 ```
+
+(`PYTHONPATH` runs need `pip install "pyserial>=3.5"` for serial channels.)
 
 The base install has no runtime dependencies and covers Linux SocketCAN (`can0`). Serial (slcan)
 channels such as `/dev/ttyACM1` or `COM5` need the optional `serial` extra (`pyserial>=3.5`):
@@ -62,13 +64,19 @@ start the interface itself.
 
 ### Serial (slcan) — Linux and Windows
 
-A serial channel (`/dev/ttyACM1`, `COM5`, `slcan:/dev/ttyACM1`) needs no bring-up step: opening it
-first sends a lone CR (clears a partial line left by a crashed session), probes `V` for a valid
-`Vhhss` version reply to synchronize, then sends `C`, `S8` (1 Mbit/s) and `O` to the board; closing
-it sends `C` to release the bus. A failed handshake also best-effort sends `C`. The
-port is standard USB CDC ACM and works driverless — `cdc_acm` on Linux, `usbser.sys` on Windows
-10/11 — with no gs_usb, libusb, Zadig or kernel slcan module. On Linux your user needs access to
-the device node (the `dialout` group).
+A serial channel (`/dev/ttyACM1`, `COM5`, `slcan:/dev/ttyACM1`) needs no bring-up step. Opening it
+first sends `x\r`: the `x` makes any complete-but-unterminated frame left by a crashed session fail
+the firmware's line validation (a bare CR would execute it), and clears the line. It then probes
+`V` for a valid `Vhhss` reply, sends `C` to abort any stale transfer and clear the firmware TX
+ring, then `S8` (1 Mbit/s) and `O`; closing sends `C` to release the bus. If the first `V` is lost
+(old TX ring full or a ~1.9 s parameter-save pause), the handshake recovers with `C` and one fresh
+`V`; `O` is retried for ~2.5 s while the firmware boots or saves parameters. A failed handshake
+also best-effort sends `C`. `x\r` is rejected with BEL and increments the firmware `srx` counter
+once per open — that is intentional resync, not an error. The port is standard USB CDC ACM and
+works driverless — `cdc_acm` on Linux, `usbser.sys` on Windows 10/11 — with no gs_usb, libusb,
+Zadig or kernel slcan module. The gripper CDC interface requires firmware **≥ 1.17.0**; older
+firmware has no interface 3 (`MI_03`) — on Linux keep using `can0`. On Linux your user needs access
+to the device node (the `dialout` group).
 
 **Use the gripper port, not the arm port.** The board exposes two CDC serial ports:
 
@@ -91,12 +99,16 @@ no third-party package.
 **One bus entry at a time.** The gs_usb (`can0`) and serial ports are two entries onto the same CAN
 bus, and the firmware grants ownership to only one:
 
-- With `can0` up, the serial `O` is rejected (BEL) and `connect()` raises `ConnectError` saying
-  `can0` may be occupied — run `sudo ip link set can0 down` and retry. NetworkManager or a boot
-  script can bring `can0` up without you asking.
+- With `can0` up, the serial `O` is rejected (BEL); `open()` retries for ~2.5 s while the board
+  boots or saves parameters, then raises `ConnectError` naming the likely causes (can0 occupied,
+  firmware still starting, or 0x25 save in progress) — on Linux check `sudo ip link set can0 down`
+  and retry. NetworkManager or a boot script can bring `can0` up without you asking.
 - While a serial channel is open, `sudo ip link set can0 up` fails.
 - A process that stops without closing (no `C`) keeps the serial bus until the next serial open
-  (whose handshake sends `C` after clearing the line) or a replug.
+  (whose handshake sends `x\r`, then `C` to clear the ring) or a replug.
+- While the serial port owns the bus, the arm refuses parameter save (`0x25`) with
+  `ERR{0x25,0x06}` (single-bank flash erase pauses the CPU ~1.9 s). Close the gripper serial / send
+  `C` first, then save.
 
 **`python-can` over slcan.** If you use `python-can` on the same port, pass the fixed bitrate —
 the firmware accepts only `S8` (1 Mbit/s) and rejects every other speed with BEL:
@@ -756,7 +768,7 @@ the config as their first argument rather than being called on the gripper.
 | --- | --- |
 | `CommandError` naming a calibration | No calibration loaded for this channel. Call `load_calibration()`. |
 | `ConnectError`, or no status frame ever | On SocketCAN, `can0` is down or the bitrate is not 1 Mbit/s (see step 2). On serial, the wrong port, or `can0` owns the bus — see the serial rows below. |
-| `ConnectError` on a serial channel mentioning `can0` occupied (BEL) | `can0` is up and owns the bus; the firmware allows one entry at a time. Run `sudo ip link set can0 down`, then reconnect. |
+| `ConnectError` on a serial channel with BEL (bus busy) | Another entry owns the bus: on Linux run `sudo ip link set can0 down`; also wait ~2 s if the board is still booting or saving parameters (`0x25`), and close/reopen to send `C`. On Windows check the gripper CDC port (interface 3 / `MI_03`) and wait ~2 s before retrying. |
 | `ConnectError`: serial port unavailable / cannot open | Wrong port (the arm CDC is interface 1 / `MI_01`; the gripper CDC is interface 3 / `MI_03`), or no permission on `/dev/ttyACM*` (add the user to `dialout`). |
 | `ImportError` mentioning pyserial | The channel is a serial one but the optional extra is not installed. Run `pip install "litegrip-python[serial]"`. |
 | `HardwareError` from `enable()` | The motor never reported `err == 1`. Check power, then `clear_fault()`. |

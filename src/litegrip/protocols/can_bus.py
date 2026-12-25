@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
 import time
 from typing import Optional
 
@@ -77,6 +78,9 @@ class LiteGripCAN:
         self._motor: Optional[MotorState] = None
         self._connected = False
         self._initialized = False
+        # Lifecycle transitions are serialized; I/O methods do not take this
+        # lock so a stop/teardown cannot be blocked behind a long action.
+        self._life_lock = threading.RLock()
         # 上一次 MIT 下发为什么没出去 —— 见 last_send_error。
         self._last_send_error: Optional[Exception] = None
 
@@ -90,41 +94,52 @@ class LiteGripCAN:
         SocketCAN interfaces auto-detect CAN/CAN-FD from the interface MTU;
         serial (slcan) channels use classic CAN only.
         """
-        if self._connected:
-            return True
+        with self._life_lock:
+            if self._connected:
+                return True
 
-        check_channel_mode(self._channel, self._canfd_mode)
+            check_channel_mode(self._channel, self._canfd_mode)
 
-        # None → let CanTransport auto-detect via interface MTU
-        mode = TransportMode.CANFD if self._canfd_mode else TransportMode.CAN
+            # None → let CanTransport auto-detect via interface MTU
+            mode = TransportMode.CANFD if self._canfd_mode else TransportMode.CAN
 
-        try:
-            self._transport = _make_transport(self._channel, mode)
+            transport = None
+            controller = None
             try:
-                self._transport.open()
-            except OSError as e:
-                if is_serial_channel(self._channel):
-                    raise ConnectError(f"串口 '{self._channel}' 不可用: {e}")
-                raise ConnectError(f"CAN 接口 '{self._channel}' 不可用: {e}")
-
-            self._controller = MotorController(self._transport)
-            self._connected = True
-        except BaseException:
-            # Release the transport on ANY failure (including Ctrl-C), so the
-            # exclusive serial handle / SLCAN owner are not leaked.
-            if self._transport is not None:
+                transport = _make_transport(self._channel, mode)
                 try:
-                    self._transport.close()
-                except Exception:
-                    pass
-            self._transport = None
-            self._controller = None
-            self._motor = None
-            self._connected = False
-            raise
-        log.info("LiteGripCAN connected on %s (mode=%s)",
-                 self._channel, self._transport.mode.name)
-        return True
+                    transport.open()
+                except OSError as e:
+                    if is_serial_channel(self._channel):
+                        raise ConnectError(f"串口 '{self._channel}' 不可用: {e}")
+                    raise ConnectError(f"CAN 接口 '{self._channel}' 不可用: {e}")
+
+                controller = MotorController(transport)
+                self._transport = transport
+                self._controller = controller
+                self._connected = True
+            except BaseException:
+                # Release the transport on ANY failure (including Ctrl-C), so
+                # the exclusive serial handle / SLCAN owner are not leaked.
+                self._transport = None
+                self._controller = None
+                self._motor = None
+                self._connected = False
+                self._initialized = False
+                if controller is not None:
+                    try:
+                        controller.close()
+                    except BaseException:
+                        pass
+                elif transport is not None:
+                    try:
+                        transport.close()
+                    except BaseException:
+                        pass
+                raise
+            log.info("LiteGripCAN connected on %s (mode=%s)",
+                     self._channel, self._transport.mode.name)
+            return True
 
     def disconnect(self, disable: bool = True) -> None:
         """Close the CAN transport and release resources.
@@ -133,33 +148,46 @@ class LiteGripCAN:
             disable: Send a disable command first (default).  ``False``
                 leaves the motor enabled after the transport is closed.
         """
-        if (not self._connected and self._transport is None
-                and self._controller is None and self._motor is None):
-            return
+        with self._life_lock:
+            if (not self._connected and self._transport is None
+                    and self._controller is None and self._motor is None):
+                return
 
-        # A registered motor may be enabled via enable()/clear_fault() as well
-        # as initialize(), so do not gate this on _initialized.  Sending a
-        # disable frame to an already-disabled motor is harmless/idempotent.
-        if disable and self._motor is not None:
+            pending: Optional[BaseException] = None
+            # A registered motor may be enabled via enable()/clear_fault() as
+            # well as initialize(), so do not gate this on _initialized.
+            # Sending a disable frame to an already-disabled motor is harmless.
+            if disable and self._motor is not None:
+                try:
+                    ok = self.disable()
+                    if not ok:
+                        log.warning("disconnect: 发送失能帧失败（%s）",
+                                    self._channel)
+                except Exception as exc:
+                    log.warning("disconnect: 发送失能帧失败（%s）: %s",
+                                self._channel, exc)
+                except BaseException as exc:
+                    pending = exc
+
+            controller = self._controller
+            transport = self._transport
+            self._controller = None
+            self._transport = None
+            self._motor = None
+            self._connected = False
+            self._initialized = False
             try:
-                ok = self.disable()
-                if not ok:
-                    log.warning("disconnect: 发送失能帧失败（%s）",
-                                self._channel)
-            except Exception as exc:
-                log.warning("disconnect: 发送失能帧失败（%s）: %s",
-                            self._channel, exc)
-
-        if self._controller:
-            self._controller.close()
-        elif self._transport:
-            self._transport.close()
-
-        self._transport = None
-        self._controller = None
-        self._motor = None
-        self._connected = False
-        self._initialized = False
+                if controller is not None:
+                    controller.close()
+                elif transport is not None:
+                    transport.close()
+            except BaseException as exc:
+                if pending is None:
+                    pending = exc
+                elif isinstance(exc, Exception):
+                    log.warning("disconnect: 关闭链路出错: %s", exc)
+            if pending is not None:
+                raise pending
 
     # ═══════════════════════════════════════════════════════════════════
     # Motor registration
@@ -199,8 +227,12 @@ class LiteGripCAN:
     # Initialization / enable / disable
     # ═══════════════════════════════════════════════════════════════════
 
-    def initialize(self) -> bool:
+    def initialize(self, abort_check=None) -> bool:
         """Full initialization: disable → switch to MIT → enable → verify feedback.
+
+        ``abort_check`` is an optional callable polled between steps; when it
+        returns true the initialization stops immediately (and never re-enables)
+        by raising :class:`HardwareError` with the stop reason.
 
         Returns:
             True if the motor reports ``err == 1`` (enabled).  ``err == 0``
@@ -218,16 +250,23 @@ class LiteGripCAN:
         m = self._motor
         last_err = -1
 
+        def check_abort() -> None:
+            if abort_check is not None and abort_check():
+                raise HardwareError("已按停止/释放中止")
+
         for attempt in range(GripperParams.FAULT_CLEAR_RETRIES):
+            check_abort()
             try:
                 # 1. Disable
                 ctrl.disable(m)
                 time.sleep(0.01)
+                check_abort()
 
                 # 2. Switch to MIT mode
                 if not ctrl.switch_control_mode(m, ControlModeCode.MIT):
                     log.warning("switchControlMode verification failed; proceeding anyway")
                 time.sleep(0.05)
+                check_abort()
 
                 # 3. Enable
                 ctrl.enable(m)
@@ -239,6 +278,7 @@ class LiteGripCAN:
                 deadline = time.monotonic() + DefaultParams.INIT_TIMEOUT_S
                 while time.monotonic() < deadline:
                     ctrl.poll(timeout_s=0.01)
+                    check_abort()
                     if m.rx_count > prev_rx:
                         err = m.error
                         if err == 1:
@@ -252,15 +292,31 @@ class LiteGripCAN:
                 else:
                     last_err = -2  # timeout, no feedback
 
+            except HardwareError:
+                # Only abort_check raises HardwareError here; make sure an
+                # enable that slipped through is undone before propagating.
+                try:
+                    ctrl.disable(m)
+                except Exception:
+                    pass
+                raise
             except Exception:
                 last_err = -3
 
+            check_abort()
             # Retry: clear fault before next attempt
             if attempt < GripperParams.FAULT_CLEAR_RETRIES - 1:
                 ctrl.clear_fault(m)
                 time.sleep(0.005)
+                check_abort()
                 ctrl.enable(m)
                 time.sleep(0.01)
+                if abort_check is not None and abort_check():
+                    try:
+                        ctrl.disable(m)
+                    except Exception:
+                        pass
+                    raise HardwareError("已按停止/释放中止")
 
         # All retries exhausted → raise
         if last_err == 0x9:

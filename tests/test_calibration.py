@@ -929,7 +929,8 @@ class TestGuidedCalibrationConsole(unittest.TestCase):
                 return True
 
         tty = _Tty("\n")
-        with mock.patch.object(gripper_mod.sys, "stdin", tty), \
+        with mock.patch.object(gripper_mod.sys, "platform", "linux"), \
+                mock.patch.object(gripper_mod.sys, "stdin", tty), \
                 mock.patch.object(gripper_mod._select_mod, "select",
                                   lambda r, w, x, t: ([tty], [], [])):
             self.assertTrue(gripper_mod._stdin_enter_pressed())
@@ -940,7 +941,8 @@ class TestGuidedCalibrationConsole(unittest.TestCase):
                 return True
 
         tty = _Tty()
-        with mock.patch.object(gripper_mod.sys, "stdin", tty), \
+        with mock.patch.object(gripper_mod.sys, "platform", "linux"), \
+                mock.patch.object(gripper_mod.sys, "stdin", tty), \
                 mock.patch.object(gripper_mod._select_mod, "select",
                                   lambda r, w, x, t: ([], [], [])):
             self.assertFalse(gripper_mod._stdin_enter_pressed())
@@ -953,8 +955,6 @@ class TestLibraryDoesNotSilenceItsOwnLogs(unittest.TestCase):
         self.assertEqual(logging.getLogger("litegrip").handlers, [])
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestCalibrationChannelCanonicalization(unittest.TestCase):
@@ -1242,7 +1242,8 @@ class TestGuidedCalibrationStdin(unittest.TestCase):
     """引导式标定的 stdin 守卫：None / 已关闭 / EOF / Windows msvcrt。"""
 
     def test_stdin_enter_pressed_with_stdin_none_is_false(self):
-        with mock.patch.object(gripper_mod.sys, "stdin", None):
+        with mock.patch.object(gripper_mod.sys, "platform", "linux"), \
+                mock.patch.object(gripper_mod.sys, "stdin", None):
             self.assertFalse(gripper_mod._stdin_enter_pressed())
 
     def test_stdin_enter_pressed_with_closed_stdin_is_false(self):
@@ -1252,7 +1253,8 @@ class TestGuidedCalibrationStdin(unittest.TestCase):
             def isatty(self):
                 raise ValueError("I/O operation on closed file")
 
-        with mock.patch.object(gripper_mod.sys, "stdin", _Closed()):
+        with mock.patch.object(gripper_mod.sys, "platform", "linux"), \
+                mock.patch.object(gripper_mod.sys, "stdin", _Closed()):
             self.assertFalse(gripper_mod._stdin_enter_pressed())
 
     def test_posix_eof_is_not_enter(self):
@@ -1333,3 +1335,7 @@ class TestGuidedCalibrationWindowsConsole(unittest.TestCase):
         def raise_valueerror():
             raise ValueError("closed")
         self.assertFalse(self._call(lambda: True, raise_valueerror))
+
+
+if __name__ == "__main__":
+    unittest.main()

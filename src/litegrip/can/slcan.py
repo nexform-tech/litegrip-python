@@ -25,8 +25,14 @@ log = logging.getLogger("litegrip.can.slcan")
 
 #: Max wait for each handshake command's reply (seconds).
 _HANDSHAKE_TIMEOUT_S = 0.3
-#: Handshake sequence: close channel, 1 Mbps (S8), open channel.
-_HANDSHAKE_COMMANDS = (b"C\r", b"S8\r", b"O\r")
+#: Recovery budget for the first version probe when the device is busy (0x25
+#: flash save stalls CPU/ISR ~1.9 s) or a crashed session left the TX ring full.
+_RECOVERY_TIMEOUT_S = 2.2
+#: Total budget for retrying `O` while firmware is still booting or saving.
+_O_BEL_RETRY_BUDGET_S = 2.5
+_O_BEL_RETRY_INTERVAL_S = 0.15
+#: Handshake commands after version sync (the channel is cleared before them).
+_HANDSHAKE_COMMANDS = (b"S8\r", b"O\r")
 #: A complete ``t`` frame is at most 1 + 3 + 1 + 16 = 21 bytes; keep some slack
 #: so an unterminated garbage run cannot grow the RX buffer without bound.
 _MAX_LINE = 64
@@ -36,10 +42,16 @@ _READ_POLL_S = 0.001
 #: Single bounded write timeout set at open (also the default ``send`` bound),
 #: so normal frames do not reconfigure the pyserial port twice per send.
 _DEFAULT_WRITE_TIMEOUT_S = 0.1
-#: Non-positive caller timeouts are mapped to this tiny positive bound: pyserial
-#: treats 0 as non-blocking, where a full buffer can spin forever.
-_MIN_WRITE_TIMEOUT_S = 1e-6
-#: Short bound for cleanup writes (resync CR / release C on a failed open).
+#: Non-positive caller timeouts are mapped to this small positive bound: pyserial
+#: treats 0 as non-blocking (a full buffer can spin forever), and its POSIX
+#: write path checks elapsed time *after* the bytes were written, so a ~1 µs
+#: bound falsely times out complete frames.  5 ms is safely above scheduling
+#: jitter while still bounded.
+_MIN_WRITE_TIMEOUT_S = 0.005
+#: Upper bound for a caller-supplied write timeout (keeps close() bounded and
+#: avoids overflow in pyserial's Windows COMMTIMEOUTS millisecond conversion).
+_MAX_WRITE_TIMEOUT_S = 300.0
+#: Short bound for cleanup writes (invalidating x\r / release C on a failed open).
 _CLEANUP_WRITE_TIMEOUT_S = 0.05
 #: Best-effort bounded wait for the ``C`` ack when closing.
 _CLOSE_ACK_TIMEOUT_S = 0.1
@@ -83,9 +95,14 @@ def is_serial_channel(channel: str) -> bool:
     """
     if not isinstance(channel, str):
         return False
-    if _has_slcan_prefix(channel):
+    # Keep rejecting embedded/trailing control newlines, but treat surrounding
+    # spaces/tabs the same way resolve_serial_port()/calibration keys do.
+    if "\n" in channel or "\r" in channel:
+        return False
+    text = channel.strip(" \t")
+    if _has_slcan_prefix(text):
         return True
-    return _SERIAL_PORT_RE.match(channel) is not None
+    return _SERIAL_PORT_RE.match(text) is not None
 
 
 def resolve_serial_port(channel: str) -> str:
@@ -134,6 +151,9 @@ class SlcanTransport:
         # TX lock serializes write_timeout mutation + write + restore and
         # close's C write; RX lock serializes _rx_buf pump/pop.  Locks are
         # never held across sleep loops, so E-stop writes stay responsive.
+        # Lifecycle lock serializes open()/close()/drain(); lock order is
+        # life -> tx -> rx (recv/send take only rx or tx).
+        self._life_lock = threading.RLock()
         self._tx_lock = threading.Lock()
         self._rx_lock = threading.Lock()
         # Last serial read I/O error seen by the pump; surfaced from recv().
@@ -179,54 +199,59 @@ class SlcanTransport:
     def open(self) -> None:
         """Open the serial port and run the slcan handshake.
 
-        The handshake clears any partial firmware line, synchronizes on the
-        ``V`` version reply (``Vhhss``), then runs ``C``/``S8``/``O``.
+        The handshake invalidates a partial firmware line (``x\\r``), synchronizes
+        on the ``V`` version reply (``Vhhss``), clears the channel/ring with
+        ``C`` and then opens at 1 Mbps (``S8``/``O``).  If the first ``V`` is
+        lost because the previous session filled the TX ring or firmware is
+        busy saving parameters, it recovers via ``C`` and one fresh ``V`` probe.
+        ``O`` is retried for a bounded window while firmware boots / saves.
 
         Raises:
             ConnectError: the port could not be opened, a handshake command
                 timed out, or the firmware rejected it with BEL (e.g. ``O``
-                while ``can0`` is occupied).
+                while ``can0`` is occupied or firmware is still booting).
         """
-        if self._is_open:
-            return
+        with self._life_lock:
+            if self._is_open:
+                return
 
-        port = self._channel
-        ser = self._open_serial(self._serial_mod, port)
+            port = self._channel
+            ser = self._open_serial(self._serial_mod, port)
 
-        self._ser = ser
-        handshake_started = False
-        try:
+            self._ser = ser
+            handshake_started = False
             try:
-                ser.reset_input_buffer()
-            except (OSError, ValueError) as exc:
-                raise ConnectError(
-                    f"无法初始化串口 '{port}': {exc}") from exc
-            with self._rx_lock:
-                self._rx_buf.clear()
-            self._io_error = None
-            handshake_started = True
-            self._handshake()
-        except BaseException:
-            # Any failure (including Ctrl-C / SystemExit) must release the
-            # handle and, if we may have sent O, best-effort release the bus.
-            try:
-                if handshake_started:
-                    with self._tx_lock:
-                        self._best_effort_release(ser)
-            finally:
                 try:
-                    ser.close()
-                except Exception:
-                    pass
+                    ser.reset_input_buffer()
+                except (OSError, ValueError) as exc:
+                    raise ConnectError(
+                        f"无法初始化串口 '{port}': {exc}") from exc
                 with self._rx_lock:
                     self._rx_buf.clear()
-                self._ser = None
-                self._is_open = False
                 self._io_error = None
-            raise
+                handshake_started = True
+                self._handshake()
+            except BaseException:
+                # Any failure (including Ctrl-C / SystemExit) must release the
+                # handle and, if we may have sent O, best-effort release the bus.
+                try:
+                    if handshake_started:
+                        with self._tx_lock:
+                            self._best_effort_release(ser)
+                finally:
+                    try:
+                        ser.close()
+                    except Exception:
+                        pass
+                    with self._rx_lock:
+                        self._rx_buf.clear()
+                    self._ser = None
+                    self._is_open = False
+                    self._io_error = None
+                raise
 
-        self._is_open = True
-        log.info("slcan transport opened on %s (mode=CAN)", self._channel)
+            self._is_open = True
+            log.info("slcan transport opened on %s (mode=CAN)", self._channel)
 
     def _best_effort_release(self, ser) -> None:
         """One short bounded ``C\\r`` so a failed open does not leave the bus owned."""
@@ -238,62 +263,115 @@ class SlcanTransport:
             log.debug("slcan open cleanup: 释放总线失败（%s）: %s",
                       self._channel, exc)
 
+    def _write_handshake(self, data: bytes, what: str) -> None:
+        try:
+            self._write_raw(data)
+        except (TimeoutError, CommError) as exc:
+            raise ConnectError(
+                f"slcan 握手失败：向 {self._channel} 发送{what}失败: {exc}"
+            ) from exc
+
     def _handshake(self) -> None:
         timeout_s = _HANDSHAKE_TIMEOUT_S
         # A previous crashed session may have left a partial line in the
         # firmware's 64 B line buffer; send an invalidating byte + CR so a
         # complete-but-unterminated stale `t...` frame cannot be executed by
         # the firmware when the CR terminates it.
-        try:
-            self._write_raw(b"x\r")
-        except (TimeoutError, CommError) as exc:
-            raise ConnectError(
-                f"slcan 握手失败：向 {self._channel} 发送同步失效行失败: {exc}"
-            ) from exc
+        self._write_handshake(b"x\r", "同步失效行")
 
-        # Synchronize on a distinctive reply before the positional C/S8/O
-        # sequence, so a stale device-FIFO ACK cannot shift replies and hide
-        # an O BEL (can0 occupied).
-        try:
-            self._write_raw(b"V\r")
-        except (TimeoutError, CommError) as exc:
-            raise ConnectError(
-                f"slcan 握手失败：向 {self._channel} 发送 b'V\\r' 失败: {exc}"
-            ) from exc
+        # Synchronize on a distinctive reply first, so a stale device-FIFO ACK
+        # cannot shift replies and hide an O BEL (can0 occupied).
+        self._write_handshake(b"V\r", " b'V\\r' ")
+        channel_cleared = False
         if not self._wait_for_version(timeout_s):
+            # A crashed session may have left the 32-slot firmware TX ring full
+            # (V reply dropped), or a 0x25 flash save is pausing the CPU.  C
+            # aborts EP5 IN and clears the ring; then retry V once.
+            self._write_handshake(b"C\r", " b'C\\r'（恢复）")
+            if not self._wait_for_c_ack(_RECOVERY_TIMEOUT_S):
+                raise ConnectError(self._timeout_message(b"C\\r", _RECOVERY_TIMEOUT_S,
+                                                         busy_hint=True))
+            self._write_handshake(b"V\r", " b'V\\r'（恢复）")
+            if not self._wait_for_version(timeout_s):
+                raise ConnectError(self._timeout_message(b"V\\r", timeout_s,
+                                                         busy_hint=True))
+            channel_cleared = True
+        if not channel_cleared:
+            # Normal path: C clears the ring and releases any stale owner.  Its
+            # ACK is a bare CR; ignore any earlier BEL/stale line.
+            self._write_handshake(b"C\r", " b'C\\r' ")
+            if not self._wait_for_c_ack(timeout_s):
+                raise ConnectError(self._timeout_message(b"C\\r", timeout_s,
+                                                         busy_hint=True))
+            channel_cleared = True
+
+        # S8 then O (with O retry: startup / flash save window returns BEL).
+        self._write_handshake(b"S8\r", " b'S8\\r' ")
+        reply = self._read_reply(timeout_s)
+        if reply is None:
+            raise ConnectError(self._timeout_message(b"S8\\r", timeout_s))
+        if reply == b"\a":
             raise ConnectError(
-                f"slcan 握手超时：{self._channel} 对 b'V\\r' 在 "
-                f"{timeout_s:.1f} s 内没有有效的版本回包（Vhhss）。确认选的是"
-                "夹爪串口（USB interface 3 / MI_03），不是机械臂串口"
-                "（interface 1 / MI_01）。"
+                f"slcan 握手被固件拒绝（BEL）：{self._channel} 拒绝了 b'S8\\r'"
             )
+        self._open_with_retry(timeout_s)
 
-        for cmd in _HANDSHAKE_COMMANDS:
-            try:
-                self._write_raw(cmd)
-            except (TimeoutError, CommError) as exc:
-                raise ConnectError(
-                    f"slcan 握手失败：向 {self._channel} 发送 {cmd!r} 失败: {exc}"
-                ) from exc
+    def _timeout_message(self, cmd_repr: str, timeout_s: float,
+                         busy_hint: bool = False) -> str:
+        msg = (
+            f"slcan 握手超时：{self._channel} 对 {cmd_repr} 在 "
+            f"{timeout_s:.1f} s 内没有有效回包。确认选的是夹爪串口"
+            "（USB interface 3 / MI_03），不是机械臂串口"
+            "（interface 1 / MI_01）。"
+        )
+        if busy_hint:
+            msg += ("若端口正确，固件可能仍在启动或正在保存参数（0x25，约 2 s），"
+                    "稍后重试。")
+        return msg
 
-            reply = self._read_reply(timeout_s)
-            if reply is None:
+    def _wait_for_c_ack(self, timeout_s: float, ser=None) -> bool:
+        """Wait for C's bare CR ack, ignoring stale BEL/echo/stale frames."""
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            res = self._read_line(remaining, ser=ser)
+            if res is None:
+                return False
+            line, term = res
+            if term == b"\r" and not line:
+                return True
+            # BEL (e.g. from the invalidating x line) and non-empty stale
+            # lines/frames are not C's ack; keep waiting within the deadline.
+
+    def _open_with_retry(self, timeout_s: float) -> None:
+        """Send O; retry BEL/timeout while firmware boots or saves params."""
+        deadline = time.monotonic() + max(0.0, _O_BEL_RETRY_BUDGET_S)
+        last_reply = None
+        while True:
+            self._write_handshake(b"O\r", " b'O\\r' ")
+            remaining_budget = deadline - time.monotonic()
+            if remaining_budget <= 0:
+                wait = timeout_s if last_reply is None else min(
+                    timeout_s, max(0.01, timeout_s))
+            else:
+                wait = max(0.01, min(timeout_s, remaining_budget))
+            reply = self._read_reply(wait)
+            last_reply = reply
+            if reply == b"\r":
+                return
+            if time.monotonic() >= deadline:
+                if reply is None:
+                    raise ConnectError(self._timeout_message(
+                        "b'O\\r'", timeout_s, busy_hint=True))
                 raise ConnectError(
-                    f"slcan 握手超时：{self._channel} 对 {cmd!r} 在 "
-                    f"{timeout_s:.1f} s 内没有回包。确认选的是夹爪串口"
-                    "（USB interface 3 / MI_03），不是机械臂串口"
-                    "（interface 1 / MI_01）。"
+                    "slcan 开启总线被固件拒绝（BEL）：CAN 入口(can0 / 夹爪串口) 可能正被占用"
+                    "（先执行 `ip link set can0 down` 关闭 can0；若刚上电或正在保存参数"
+                    "（0x25，约 2 s）请稍后重试）。"
                 )
-            if reply == b"\a":
-                if cmd == b"O\r":
-                    raise ConnectError(
-                        "slcan 开启总线被固件拒绝（BEL）：CAN 接口(can0) 可能正被占用，"
-                        "先执行 `ip link set can0 down` 再重试。"
-                    )
-                raise ConnectError(
-                    f"slcan 握手被固件拒绝（BEL）：{self._channel} 拒绝了 {cmd!r}"
-                )
-            # reply == b"\r": OK.
+            time.sleep(min(_O_BEL_RETRY_INTERVAL_S,
+                           max(0.0, deadline - time.monotonic())))
 
     def _wait_for_version(self, timeout_s: float) -> bool:
         """Wait for a valid ``Vhhss`` reply, ignoring stale bare CR/BEL/noise."""
@@ -385,42 +463,45 @@ class SlcanTransport:
         the release command fails.  Bounded: never calls pyserial ``flush()``,
         which can block forever on a wedged CDC device.
         """
-        ser = None
-        wrote_c = False
-        try:
-            with self._tx_lock:
-                with self._rx_lock:
-                    ser = self._ser
-                    was_open = self._is_open
-                    self._ser = None
-                    self._is_open = False
-                    self._rx_buf.clear()
-                    self._io_error = None
-                if ser is None:
-                    return
-                if was_open:
-                    try:
-                        self._write_serial(ser, b"C\r",
-                                           write_timeout=_DEFAULT_WRITE_TIMEOUT_S)
-                        wrote_c = True
-                    except Exception as exc:
-                        log.warning("slcan close: 释放总线失败（%s）: %s",
-                                    self._channel, exc)
+        with self._life_lock:
+            ser = None
+            wrote_c = False
+            try:
+                with self._tx_lock:
+                    with self._rx_lock:
+                        ser = self._ser
+                        was_open = self._is_open
+                        self._ser = None
+                        self._is_open = False
+                        self._rx_buf.clear()
+                        self._io_error = None
+                    if ser is None:
+                        return
+                    if was_open:
+                        try:
+                            self._write_serial(
+                                ser, b"C\r",
+                                write_timeout=_DEFAULT_WRITE_TIMEOUT_S)
+                            wrote_c = True
+                        except Exception as exc:
+                            log.warning("slcan close: 释放总线失败（%s）: %s",
+                                        self._channel, exc)
 
-            # Read the C ack outside the TX lock (bounded sleep loop must not
-            # block an E-stop send); the handle is detached from the transport.
-            if wrote_c:
-                try:
-                    self._read_reply(_CLOSE_ACK_TIMEOUT_S, ser=ser)
-                except Exception:
-                    pass
-        finally:
-            if ser is not None:
-                try:
-                    ser.close()
-                except Exception as exc:
-                    log.warning("slcan close: 关闭串口失败（%s）: %s",
-                                self._channel, exc)
+                # Read the C ack outside the TX lock (bounded sleep loop must
+                # not block an E-stop send); the handle is detached from the
+                # transport.
+                if wrote_c:
+                    try:
+                        self._wait_for_c_ack(_CLOSE_ACK_TIMEOUT_S, ser=ser)
+                    except Exception:
+                        pass
+            finally:
+                if ser is not None:
+                    try:
+                        ser.close()
+                    except Exception as exc:
+                        log.warning("slcan close: 关闭串口失败（%s）: %s",
+                                    self._channel, exc)
 
     # ── receive filtering ─────────────────────────────────────────────────
 
@@ -447,14 +528,33 @@ class SlcanTransport:
 
     @staticmethod
     def _normalize_write_timeout(value) -> float:
-        """Validate a write bound; map <= 0 to a tiny positive select timeout."""
+        """Validate a write bound; map <= 0 to a small positive bound."""
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"非法写超时: {value!r}")
         try:
             v = float(value)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, OverflowError) as exc:
             raise ValueError(f"非法写超时: {value!r}") from exc
         if not math.isfinite(v):
             raise ValueError(f"写超时必须为有限数: {value!r}")
+        if v > _MAX_WRITE_TIMEOUT_S:
+            raise ValueError(
+                f"写超时过大: {value!r}（上限 {_MAX_WRITE_TIMEOUT_S:g} s）")
         return _MIN_WRITE_TIMEOUT_S if v <= 0.0 else v
+
+    @staticmethod
+    def _normalize_recv_timeout(value) -> Optional[float]:
+        if value is None:
+            return None
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"非法读取超时: {value!r}")
+        try:
+            v = float(value)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(f"非法读取超时: {value!r}") from exc
+        if not math.isfinite(v):
+            raise ValueError(f"读取超时必须为有限数: {value!r}")
+        return max(0.0, v)
 
     def _terminate_line(self, ser) -> None:
         """Best-effort invalidating line to close a partial firmware line.
@@ -487,7 +587,7 @@ class SlcanTransport:
                       write_timeout: Optional[float] = None,
                       *, resync_on_error: bool = True) -> None:
         """Write *data* to *ser*; caller holds ``_tx_lock``."""
-        changed_timeout = False
+        attempted_timeout_change = False
         previous_timeout = None
         if write_timeout is not None:
             wanted = self._normalize_write_timeout(write_timeout)
@@ -499,11 +599,13 @@ class SlcanTransport:
             # from the open-time one; its setter reconfigures the whole port.
             if (previous_timeout is None
                     or abs(float(previous_timeout) - wanted) > 1e-12):
+                attempted_timeout_change = True
                 try:
                     ser.write_timeout = wanted
-                    changed_timeout = True
                 except Exception:
-                    changed_timeout = False
+                    # pyserial's setter may have updated the attribute before
+                    # reconfigure_port() failed; restore it in finally.
+                    pass
 
         try:
             try:
@@ -524,6 +626,12 @@ class SlcanTransport:
                     f"slcan 发送失败（{self._channel}）：{exc}"
                     "（帧可能已部分发出）"
                 ) from exc
+            except BaseException:
+                # Ctrl-C / SystemExit during write can leave a partial line in
+                # the firmware; invalidate it before propagating.
+                if resync_on_error and data != b"x\r":
+                    self._terminate_line(ser)
+                raise
             if written is not None and written != len(data):
                 if resync_on_error and data != b"x\r":
                     self._terminate_line(ser)
@@ -532,7 +640,7 @@ class SlcanTransport:
                     f"{written}/{len(data)} 字节（帧可能已部分发出）"
                 )
         finally:
-            if changed_timeout and previous_timeout is not None:
+            if attempted_timeout_change and previous_timeout is not None:
                 try:
                     ser.write_timeout = previous_timeout
                 except Exception:
@@ -560,7 +668,8 @@ class SlcanTransport:
             ValueError: ``can_id`` is not an int in 0x000–0x7FF, ``data`` is
                 not bytes-like, DLC > 8, or ``timeout`` is not finite.
             TimeoutError: the serial write timed out; the frame may have been
-                partially transmitted (a best-effort CR is sent to resync).
+                partially transmitted (a best-effort ``x\r`` invalidating line
+                is sent to resync; a bare CR must not be used).
             CommError: the serial write failed; the frame may have been
                 partially transmitted.
         """
@@ -711,10 +820,11 @@ class SlcanTransport:
         """
         if not self._is_open or self._ser is None:
             return None
-        if timeout_s is None:
+        timeout_f = self._normalize_recv_timeout(timeout_s)
+        if timeout_f is None:
             deadline = None
         else:
-            deadline = time.monotonic() + max(0.0, timeout_s)
+            deadline = time.monotonic() + timeout_f
 
         while True:
             frame = None
@@ -743,7 +853,7 @@ class SlcanTransport:
             if io_error is not None:
                 raise CommError(
                     f"slcan 读取失败（{self._channel}）：{io_error}") from io_error
-            if timeout_s is not None and timeout_s <= 0:
+            if timeout_f is not None and timeout_f <= 0:
                 return None
             if deadline is None:
                 time.sleep(_READ_POLL_S)
@@ -759,24 +869,26 @@ class SlcanTransport:
         This is host-side only: frames already queued in the device are still
         delivered afterwards.
         """
-        with self._rx_lock:
-            self._rx_buf.clear()
-            ser = self._ser
-            if ser is None:
-                return
-            try:
-                ser.reset_input_buffer()
-                self._io_error = None
-            except Exception as exc:
-                log.debug("slcan drain reset_input_buffer failed on %s: %s",
-                          self._channel, exc)
+        with self._life_lock:
+            with self._rx_lock:
+                self._rx_buf.clear()
+                ser = self._ser
+                if ser is None:
+                    return
                 try:
-                    waiting = ser.in_waiting
-                    if waiting:
-                        ser.read(waiting)
+                    ser.reset_input_buffer()
                     self._io_error = None
-                except Exception as inner:
-                    self._io_error = inner
+                except Exception as exc:
+                    log.debug(
+                        "slcan drain reset_input_buffer failed on %s: %s",
+                        self._channel, exc)
+                    try:
+                        waiting = ser.in_waiting
+                        if waiting:
+                            ser.read(waiting)
+                        self._io_error = None
+                    except Exception as inner:
+                        self._io_error = inner
 
     # ── context manager ─────────────────────────────────────────────────
 

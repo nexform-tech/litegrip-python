@@ -85,7 +85,7 @@ def build_parser() -> argparse.ArgumentParser:
     # `zero --channel can0` and `status --can-id 0x08` read naturally).
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--channel", default="can0",
-                        help="CAN interface (default: can0)")
+                        help="CAN interface or serial slcan port, e.g. can0, /dev/ttyACM1, COM5, slcan:COM5 (default: can0)")
     common.add_argument("--can-id", type=_hex, default=0x08,
                         help="motor CAN ID (default: 0x08)")
     common.add_argument("--mst-id", type=_hex, default=None,

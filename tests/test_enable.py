@@ -135,8 +135,6 @@ class TestDisconnectFlag(unittest.TestCase):
         self.assertIn("close", ctrl.calls)
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class TestEnableAndClearFaultAreTruthful(unittest.TestCase):
@@ -194,3 +192,7 @@ class TestEnableAndClearFaultAreTruthful(unittest.TestCase):
         self.assertTrue(any("失能" in line or "disable" in line
                             for line in caught.output), caught.output)
         self.assertIn("close", ctrl.calls)
+
+
+if __name__ == "__main__":
+    unittest.main()

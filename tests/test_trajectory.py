@@ -313,8 +313,9 @@ class PathTest(unittest.TestCase):
 
     def test_a_bare_name_lands_in_the_directory_with_an_extension(self):
         os.environ["LITEGRIP_TRAJ_DIR"] = "/tmp/lg"
-        self.assertEqual(resolve_path("pick"), "/tmp/lg/pick.lgt")
-        self.assertEqual(resolve_path("pick.lgt"), "/tmp/lg/pick.lgt")
+        expected = os.path.join("/tmp/lg", "pick.lgt")
+        self.assertEqual(resolve_path("pick"), expected)
+        self.assertEqual(resolve_path("pick.lgt"), expected)
 
     def test_a_path_is_used_as_written(self):
         self.assertEqual(resolve_path("out/pick.lgt"), "out/pick.lgt")
