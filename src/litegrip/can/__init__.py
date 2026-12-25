@@ -5,6 +5,7 @@ Uses only Python stdlib + socket (Linux SocketCAN).
 """
 
 from .transport import CanTransport, CanMode, CanFrame
+from .slcan import SlcanTransport
 from .protocol import (
     pack_mit_frame,
     unpack_status_frame,
@@ -22,6 +23,7 @@ from .controller import MotorController
 
 __all__ = [
     "CanTransport",
+    "SlcanTransport",
     "CanMode",
     "CanFrame",
     "pack_mit_frame",
