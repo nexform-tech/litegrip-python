@@ -54,6 +54,12 @@ def _import_serial():
 #: ``\\\\.\\COMx`` device path.  The ``slcan:`` prefix is handled separately.
 _SERIAL_PORT_RE = re.compile(
     r"^(?:/dev/.+|COM\d+|\\\\\.\\COM\d+)$", re.IGNORECASE)
+_SLCAN_PREFIX = "slcan:"
+
+
+def _has_slcan_prefix(channel: str) -> bool:
+    """Case-insensitive ``slcan:`` prefix test (Windows port names ignore case)."""
+    return channel[:len(_SLCAN_PREFIX)].lower() == _SLCAN_PREFIX
 
 
 def is_serial_channel(channel: str) -> bool:
@@ -65,16 +71,24 @@ def is_serial_channel(channel: str) -> bool:
     """
     if not isinstance(channel, str):
         return False
-    if channel.startswith("slcan:"):
+    if _has_slcan_prefix(channel):
         return True
     return _SERIAL_PORT_RE.match(channel) is not None
 
 
 def resolve_serial_port(channel: str) -> str:
-    """Return the port name for *channel*, stripping a leading ``slcan:``."""
-    if channel.startswith("slcan:"):
-        return channel[len("slcan:"):]
-    return channel
+    """Return the port name for *channel*, stripping a leading ``slcan:``.
+
+    Raises:
+        ValueError: the stripped port name is empty (e.g. ``"slcan:"``).
+    """
+    port = channel[len(_SLCAN_PREFIX):] if _has_slcan_prefix(channel) else channel
+    if not port.strip():
+        raise ValueError(
+            f"串口通道 {channel!r} 缺少端口名"
+            "（例如 'slcan:/dev/ttyACM1' 或 'COM5'）"
+        )
+    return port
 
 
 class SlcanTransport:

@@ -27,7 +27,7 @@ from ..exceptions import (CommandError, CommError, ConnectError, HardwareError,
 log = logging.getLogger("litegrip.can_bus")
 
 
-def _check_channel_mode(channel: str, canfd_mode: Optional[bool]) -> None:
+def check_channel_mode(channel: str, canfd_mode: Optional[bool]) -> None:
     """Refuse CAN FD on a serial (slcan) channel with a clear ConnectError."""
     if canfd_mode and is_serial_channel(channel):
         raise ConnectError(
@@ -40,7 +40,7 @@ def _make_transport(channel: str,
                     mode: TransportMode) -> CanTransport | SlcanTransport:
     """Build the transport for *channel*: serial (slcan) or SocketCAN."""
     if is_serial_channel(channel):
-        _check_channel_mode(channel, mode == TransportMode.CANFD)
+        check_channel_mode(channel, mode == TransportMode.CANFD)
         return SlcanTransport(channel)
     return CanTransport(channel, mode)
 
@@ -68,7 +68,7 @@ class LiteGripCAN:
     ):
         self._channel = channel
         self._canfd_mode = canfd_mode
-        self._transport: Optional[CanTransport] = None
+        self._transport: Optional[CanTransport | SlcanTransport] = None
         self._controller: Optional[MotorController] = None
         self._motor: Optional[MotorState] = None
         self._connected = False
@@ -81,11 +81,15 @@ class LiteGripCAN:
     # ═══════════════════════════════════════════════════════════════════
 
     def connect(self) -> bool:
-        """Open the CAN transport. Auto-detects CAN/CAN-FD mode."""
+        """Open the transport for this channel.
+
+        SocketCAN interfaces auto-detect CAN/CAN-FD from the interface MTU;
+        serial (slcan) channels use classic CAN only.
+        """
         if self._connected:
             return True
 
-        _check_channel_mode(self._channel, self._canfd_mode)
+        check_channel_mode(self._channel, self._canfd_mode)
 
         # None → let CanTransport auto-detect via interface MTU
         mode = TransportMode.CANFD if self._canfd_mode else TransportMode.CAN
@@ -94,6 +98,8 @@ class LiteGripCAN:
             self._transport = _make_transport(self._channel, mode)
             self._transport.open()
         except OSError as e:
+            if is_serial_channel(self._channel):
+                raise ConnectError(f"串口 '{self._channel}' 不可用: {e}")
             raise ConnectError(f"CAN 接口 '{self._channel}' 不可用: {e}")
 
         self._controller = MotorController(self._transport)

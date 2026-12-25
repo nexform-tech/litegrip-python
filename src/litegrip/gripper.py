@@ -34,7 +34,7 @@ from datetime import datetime
 from typing import Callable, List, Optional
 
 from .can.motor import MotorType
-from .protocols.can_bus import LiteGripCAN, _check_channel_mode
+from .protocols.can_bus import LiteGripCAN, check_channel_mode
 from .actions import (
     EnableResult,
     GraspResult,
@@ -433,7 +433,7 @@ class LiteGrip:
         if self._connected:
             return True
 
-        _check_channel_mode(self._channel, self._canfd_mode)
+        check_channel_mode(self._channel, self._canfd_mode)
 
         try:
             self._can = LiteGripCAN(

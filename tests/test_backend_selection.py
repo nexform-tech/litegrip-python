@@ -16,6 +16,11 @@ import sys
 import types
 from pathlib import Path
 
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    tomllib = None
+
 import pytest
 
 import _sdkpath  # noqa: F401
@@ -127,6 +132,9 @@ def fake_serial(monkeypatch):
     ("slcan:COM5", True),
     ("slcan:/dev/ttyACM1", True),
     ("slcan:\\\\.\\COM7", True),
+    ("SLCAN:COM5", True),
+    ("SLCAN:/dev/ttyACM1", True),
+    ("slcan:", True),
 ])
 def test_channel_kind(channel, expect):
     assert is_serial_channel(channel) is expect
@@ -141,12 +149,25 @@ def test_channel_helpers_are_exported_from_the_package():
     ("slcan:/dev/ttyACM1", "/dev/ttyACM1"),
     ("slcan:COM5", "COM5"),
     ("slcan:\\\\.\\COM7", "\\\\.\\COM7"),
+    ("SLCAN:COM5", "COM5"),
     ("/dev/ttyACM1", "/dev/ttyACM1"),
     ("COM5", "COM5"),
     ("can0", "can0"),
 ])
 def test_resolve_serial_port(channel, port):
     assert resolve_serial_port(channel) == port
+
+
+@pytest.mark.parametrize("channel", ["slcan:", "SLCAN:", "slcan:   "])
+def test_empty_serial_port_is_rejected(channel, fake_serial):
+    assert is_serial_channel(channel) is True
+    with pytest.raises(ValueError) as ctx:
+        resolve_serial_port(channel)
+    assert "缺少端口名" in str(ctx.value)
+    with pytest.raises(ValueError):
+        SlcanTransport(channel)
+    with pytest.raises(ValueError):
+        _make_transport(channel, can_bus.TransportMode.CAN)
 
 
 # ── 工厂选择 ─────────────────────────────────────────────────────────────
@@ -188,6 +209,7 @@ def test_make_transport_refuses_canfd_on_serial(fake_serial):
     ("can0", True, can_bus.TransportMode.CANFD),
     ("vcan0", False, can_bus.TransportMode.CAN),
     ("COM5", False, can_bus.TransportMode.CAN),
+    ("COM5", None, can_bus.TransportMode.CAN),
     ("slcan:/dev/ttyACM1", False, can_bus.TransportMode.CAN),
 ])
 def test_connect_routes_through_factory(monkeypatch, channel, canfd,
@@ -263,7 +285,8 @@ def test_connect_chooses_slcan_for_serial(monkeypatch, fake_serial):
 
 
 def test_litegrip_connects_over_serial_channel(fake_serial):
-    grip = LiteGrip(channel="slcan:/dev/ttyACM1", mst_id=0x18)
+    grip = LiteGrip(channel="slcan:/dev/ttyACM1", mst_id=0x18,
+                    canfd_mode=None)
     try:
         assert grip.connect() is True
         assert isinstance(grip._can._transport, SlcanTransport)
@@ -271,6 +294,18 @@ def test_litegrip_connects_over_serial_channel(fake_serial):
     finally:
         grip.disconnect()
     assert fake_serial.instances[-1].closed is True
+
+
+def test_serial_canfd_none_is_accepted_as_classic_can(fake_serial):
+    can = LiteGripCAN(channel="COM5", canfd_mode=None)
+    try:
+        assert can.connect() is True
+        assert isinstance(can._transport, SlcanTransport)
+        assert can._transport.mode == CanMode.CAN
+        assert fake_serial.instances[-1].writes[:3] == [
+            b"C\r", b"S8\r", b"O\r"]
+    finally:
+        can.disconnect()
 
 
 # ── canfd_mode + 串口 ────────────────────────────────────────────────────
@@ -329,10 +364,55 @@ def test_serial_handshake_bel_propagates_as_connect_error(monkeypatch):
     assert fake.instances[0].closed is True
 
 
+def test_litegrip_serial_handshake_bel_propagates_as_connect_error(monkeypatch):
+    fake = _FakeSerialModule(replies={
+        b"C\r": b"\r",
+        b"S8\r": b"\r",
+        b"O\r": b"\a",
+    })
+    monkeypatch.setitem(sys.modules, "serial", fake.module)
+
+    grip = LiteGrip("COM5", mst_id=0x18)
+    with pytest.raises(ConnectError) as ctx:
+        grip.connect()
+    message = str(ctx.value)
+    assert "can0" in message
+    assert "ip link set can0 down" in message
+    assert grip.is_connected is False
+    assert fake.instances[0].closed is True
+
+
+@pytest.mark.parametrize("channel,expected", [
+    ("COM5", "串口 'COM5' 不可用"),
+    ("can0", "CAN 接口 'can0' 不可用"),
+])
+def test_connect_oserror_message_names_the_backend(monkeypatch, channel,
+                                                   expected):
+    class Failing:
+        mode = CanMode.CAN
+
+        def open(self):
+            raise OSError("boom")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(can_bus, "_make_transport",
+                        lambda ch, mode: Failing())
+    with pytest.raises(ConnectError) as ctx:
+        LiteGripCAN(channel=channel, canfd_mode=False).connect()
+    assert expected in str(ctx.value)
+
+
 # ── 可安装依赖 ───────────────────────────────────────────────────────────
 
 def test_pyproject_declares_serial_optional_dependency():
     pyproject = Path(__file__).resolve().parents[1] / "pyproject.toml"
     text = pyproject.read_text(encoding="utf-8")
-    assert re.search(r'^serial\s*=\s*\[\s*"pyserial>=3\.5"\s*\]',
-                     text, re.MULTILINE)
+    if tomllib is not None:
+        data = tomllib.loads(text)
+        assert data["project"]["optional-dependencies"]["serial"] == [
+            "pyserial>=3.5"]
+    else:
+        assert re.search(r'^serial\s*=\s*\[\s*"pyserial>=3\.5"\s*\]',
+                         text, re.MULTILINE)
