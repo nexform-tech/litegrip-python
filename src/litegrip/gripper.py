@@ -35,6 +35,7 @@ from datetime import datetime
 from typing import Callable, List, Optional
 
 from .can.motor import MotorType
+from .can.slcan import is_serial_channel
 from .protocols.can_bus import LiteGripCAN, check_channel_mode
 from .actions import (
     EnableResult,
@@ -79,6 +80,8 @@ def _zenoh_transport(role: str, key: str, port: int, host: Optional[str],
 
 # The calibration the SDK ships for the unit it ships with.  This is the
 # *standard* value: a no-argument load_calibration() reads it and nothing else.
+# It declares ``channel: can0``; serial (slcan) channels name the same shipped
+# unit through the same board, so the no-argument load applies it to them too.
 # A calibration measured on the buyer's machine is never picked up by accident
 # — name it with ``path=`` or ``LITEGRIP_CALIB``.
 _FACTORY_CALIB = _os.path.join(_os.path.dirname(__file__), "factory_calibration.json")
@@ -164,11 +167,15 @@ def _calib_channel_key(channel: str) -> str:
 
     ``can0`` / ``can1`` are already safe and keep their historical names.
     Serial channels are device paths (``/dev/ttyACM1``, ``slcan:/dev/ttyACM1``,
-    ``\\\\.\\COM10``); every character outside ``[A-Za-z0-9._-]`` becomes
-    ``_``, so the key is always a single path component under ``~/.litegrip``.
+    ``\\\\.\\COM10``); a leading ``slcan:`` prefix (matched case-insensitively,
+    like the transport) is dropped, then every character outside
+    ``[A-Za-z0-9._-]`` becomes ``_``, so the key is always a single path
+    component under ``~/.litegrip``.
     """
-    key = re.sub(r"[^A-Za-z0-9._-]", "_",
-                 channel.replace("slcan:", "").strip())
+    key = channel.strip()
+    if key[:len("slcan:")].lower() == "slcan:":
+        key = key[len("slcan:"):].strip()
+    key = re.sub(r"[^A-Za-z0-9._-]", "_", key)
     return key or "channel"
 
 
@@ -244,10 +251,12 @@ def _ignored_calib_files(channel: str) -> List[str]:
     quietly keeps running the factory calibration with a measured one next to
     it is the failure this whole change exists to stop.
 
-    Only names that could belong to *channel* are listed — ``<channel>_...json``
-    and the legacy name — so a second gripper's file does not show up in the
-    first one's log.  Anything else in that directory is not this SDK's to
-    judge (see the README for which names are recognized at all).
+    Only names that could belong to *channel* are listed — the sanitized
+    channel key (:func:`_calib_channel_key`, e.g. ``_dev_ttyACM1_...json`` for
+    ``/dev/ttyACM1``) and the legacy name — so a second gripper's file does not
+    show up in the first one's log.  Anything else in that directory is not
+    this SDK's to judge (see the README for which names are recognized at
+    all).
     """
     directory = _os.path.join(_os.path.expanduser("~"), ".litegrip")
     if not _os.path.isdir(directory):
@@ -1159,10 +1168,12 @@ class LiteGrip:
           accident: name it with ``path=``, or point ``LITEGRIP_CALIB`` at it
           (the env var is read here, ahead of the factory file).
 
-          The factory file declares ``channel: can0``, so a ``can1`` unit gets
-          nothing from a no-argument load — it fails loudly rather than
-          silently adopting ``can0``'s calibration.  Give it a calibration
-          with ``path=`` or ``LITEGRIP_CALIB``.
+          The factory file declares ``channel: can0``.  A serial (slcan)
+          channel reaches the same shipped unit on the same board, so the
+          no-argument load applies it there too.  A ``can1`` unit gets nothing
+          from a no-argument load — it fails loudly rather than silently
+          adopting ``can0``'s calibration.  Give it a calibration with
+          ``path=`` or ``LITEGRIP_CALIB``.
 
           Any file in ``~/.litegrip`` that this load passed over is named in a
           warning, with the call that would use it.
@@ -1220,7 +1231,13 @@ class LiteGrip:
                 continue
             if skip_other_channels:
                 file_channel = candidate.get("channel")
-                if file_channel and self._channel and file_channel != self._channel:
+                factory_for_serial = (
+                    src == _FACTORY_CALIB
+                    and is_serial_channel(self._channel)
+                )
+                if (file_channel and self._channel
+                        and file_channel != self._channel
+                        and not factory_for_serial):
                     log.info("跳过 %s：它声明的 channel=%s 不是本实例的 %s",
                              src, file_channel, self._channel)
                     continue
@@ -1268,8 +1285,16 @@ class LiteGrip:
         # The channel is the only thing that tells two grippers apart when both
         # sit at CAN ID 0x08, so a file that names another channel is worth
         # flagging — but it is not fatal, since older files may omit the key.
+        # The shipped factory file naming ``can0`` is expected on a serial
+        # channel (same board, same shipped unit), so it is not a mismatch.
         file_channel = data.get("channel")
-        if file_channel and self._channel and file_channel != self._channel:
+        factory_for_serial = (
+            loaded_from == _FACTORY_CALIB
+            and is_serial_channel(self._channel)
+        )
+        if (file_channel and self._channel
+                and file_channel != self._channel
+                and not factory_for_serial):
             log.warning("标定文件的 channel=%s 与本实例的 %s 不一致 —— "
                         "同一台电脑上多台夹爪共用 CAN ID 时，通道是唯一身份键，"
                         "确认没有指错文件。", file_channel, self._channel)

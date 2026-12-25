@@ -498,6 +498,36 @@ class TestPerChannelPaths(unittest.TestCase):
         with _patched_calib_env(self.dir):
             self.assertFalse(LiteGrip("can1").load_calibration())
 
+    def test_serial_channels_get_the_factory_calibration(self):
+        """串口通道连着同一块板上的出厂夹爪，无参加载必须拿到出厂标定。"""
+        with _patched_calib_env(self.dir):
+            for channel in ("/dev/ttyACM1", "COM5", "slcan:/dev/ttyACM1",
+                            "SLCAN:/dev/ttyACM1"):
+                g = LiteGrip(channel)
+                warnings = _capture_warnings(lambda: g.load_calibration())
+                self.assertTrue(g.config.calibrated, channel)
+                self._assert_factory_geometry(g)
+                self.assertFalse(
+                    [m for m in warnings if "No calibration found" in m],
+                    (channel, warnings))
+                # 出厂文件声明 can0 是预期之内，不该报通道不一致。
+                self.assertFalse(
+                    [m for m in warnings if "不一致" in m],
+                    (channel, warnings))
+
+    def test_serial_channel_still_prefers_a_matching_env_calibration(self):
+        """出厂标定是串口的隐式来源；LITEGRIP_CALIB 指了匹配文件时仍优先。"""
+        local = self._seed("tty.json", {
+            "channel": "/dev/ttyACM1", "calibrated": True,
+            "zero_position_rad": 0.114, "max_position_rad": -1.491,
+            "rad_to_mm": 74.8})
+        with _patched_calib_env(self.dir):
+            with mock.patch.dict(os.environ, {"LITEGRIP_CALIB": local}):
+                g = LiteGrip("/dev/ttyACM1")
+                self.assertTrue(g.load_calibration())
+                self.assertAlmostEqual(g.config.pos_closed_rad, 0.114)
+                self.assertAlmostEqual(g.config.rad_to_mm, 74.8)
+
     def test_an_unrecognized_name_is_never_a_candidate(self):
         """#45 台架上那份 ``can0_08_calibration.json`` 连候选都不是。
 
@@ -629,6 +659,16 @@ class TestCalibPathSanitization(unittest.TestCase):
                              os.path.join(self.dir, ".litegrip"))
             self.assertEqual(os.path.basename(prefixed),
                              "_dev_ttyACM1_calibration.json")
+
+    def test_slcan_prefix_is_matched_case_insensitively(self):
+        """``SLCAN:`` 前缀与 transport 的识别规则一致，同一个口同一个文件。"""
+        with _patched_calib_env(self.dir):
+            bare = default_calib_path("/dev/ttyACM1")
+            self.assertEqual(default_calib_path("SLCAN:/dev/ttyACM1"), bare)
+            self.assertEqual(default_calib_path("SlCan:COM10"),
+                             self._expected("COM10_calibration.json"))
+            self.assertEqual(default_calib_path("slcan:"),
+                             self._expected("channel_calibration.json"))
 
     def test_windows_com_port_names_stay_unchanged_and_safe(self):
         with _patched_calib_env(self.dir):

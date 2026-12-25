@@ -125,14 +125,13 @@ with LiteGrip("can0") as gripper:            # connect() on entry, disconnect() 
 
 On a serial channel pass the gripper port as the channel — `LiteGrip("/dev/ttyACM1")` on Linux,
 `LiteGrip("COM5")` on Windows; `LiteGrip("slcan:/dev/ttyACM1")` names the same port with an
-explicit prefix. The rest of the flow is identical, except that a no-argument `load_calibration()`
-has no implicit file on a serial channel: name one with `path=` or `LITEGRIP_CALIB` (see
-[Calibration](#calibration)).
+explicit prefix. The rest of the flow is identical: a no-argument `load_calibration()` reads the
+shipped factory calibration on a serial channel too.
 
 Two things to know before going further:
 
-- **On `can0`, the factory calibration is the default.** A no-argument `load_calibration()` reads
-  the calibration file shipped inside the SDK, which describes the shipped units. You name a
+- **The factory calibration is the default.** A no-argument `load_calibration()` reads the
+  calibration file shipped inside the SDK, which describes the shipped units. You name a
   different file only when you have one — see [Calibration](#calibration).
 - **Nothing moves before a calibration is loaded.** Every motion method raises `CommandError` on
   an uncalibrated config, because the placeholder limits describe no real travel.
@@ -330,7 +329,7 @@ DM4310's `3 Nm` rating. Its peak is `7 Nm` and the protocol ceiling is `10 Nm`.
 ### Calibration
 
 The factory calibration shipped inside the SDK is the standard value, and a no-argument load reads
-it and nothing else:
+it and nothing else on `can0` and on serial channels (`can1` has no implicit source — see below):
 
 ```python
 from litegrip import LiteGrip
@@ -342,7 +341,7 @@ with LiteGrip("can0") as gripper:
 
 | Call | What it reads or writes |
 | --- | --- |
-| `load_calibration()` → `bool` | The shipped factory calibration, plus `LITEGRIP_CALIB` when that is set (the env var wins). |
+| `load_calibration()` → `bool` | The shipped factory calibration on `can0` and serial channels; the file named by `LITEGRIP_CALIB` when set and matching this channel takes precedence. A `can1` unit with no matching env file has no implicit source and returns `False`. |
 | `load_calibration(path="/abs/file.json")` → `bool` | That file. Falls back to the factory file only if the path cannot deliver a usable calibration, and warns on a channel mismatch. |
 | `load_calibration(template="normal")` / `load_template(name)` → `bool` | **Deprecated**, kept only for backward compatibility; new code uses a no-argument `load_calibration()` or `path=`. |
 | `list_templates()` → `List[str]` | **Deprecated**, kept for compatibility; still returns `['normal', 'reverse']`. |
@@ -373,11 +372,12 @@ What follows from that:
   and Windows `COM` numbers follow enumeration, so they can change when the board is replugged and
   the default path changes with them. Pass `path=` or set `LITEGRIP_CALIB` when a calibration must
   follow the physical gripper.
-- The factory file declares `channel: can0`, so a `can1` unit — and any serial channel
-  (`/dev/ttyACM1`, `COM5`) — has no implicit source and fails loudly: `load_calibration()` returns
-  `False` rather than silently adopting `can0`'s calibration. Name a calibration with `path=` or
-  `LITEGRIP_CALIB` as shown in the next section; for a shipped unit on a serial channel, the
-  legacy `load_calibration(template="normal")` still reads the standard template.
+- The factory file declares `channel: can0`. `can0` and serial channels (`/dev/ttyACM1`, `COM5`)
+  all reach the shipped unit on the same board, so a no-argument load applies the factory
+  calibration to them too. Any other channel — a `can1` unit, say — has no implicit source and
+  fails loudly: `load_calibration()` returns `False` rather than silently adopting `can0`'s
+  calibration. Name its own calibration with `path=` or `LITEGRIP_CALIB` as shown in the next
+  section.
 
 ### Using your own calibration file
 
@@ -703,7 +703,7 @@ python3 examples/trajectory.py --play pick --repeat 3
 | --- | --- |
 | `LiteGripError` | Base class. `str()` appends the motor's code as `[0xXXXX]` when there is one. |
 | `ConnectError` | The CAN interface or serial port is unavailable, a serial handshake is refused (BEL) or times out, or the motor never replies. |
-| `CommError` | A transport read or write failed mid-session. |
+| `CommError` | A transport write failed mid-session, or a CAN read failed. |
 | `CANTimeoutError` | No reply within the timeout. |
 | `CommandError` | The command was rejected: bad argument, uncalibrated config, unknown template, or a NaN / ±inf value. |
 | `HardwareError` | The motor reported a fault code — for instance `enable()` never saw `err == 1`. |
@@ -747,12 +747,12 @@ the config as their first argument rather than being called on the gripper.
 | `CommandError` naming a calibration | No calibration loaded for this channel. Call `load_calibration()`. |
 | `ConnectError`, or no status frame ever | On SocketCAN, `can0` is down or the bitrate is not 1 Mbit/s (see step 2). On serial, the wrong port, or `can0` owns the bus — see the serial rows below. |
 | `ConnectError` on a serial channel mentioning `can0` occupied (BEL) | `can0` is up and owns the bus; the firmware allows one entry at a time. Run `sudo ip link set can0 down`, then reconnect. |
-| `ConnectError`: serial port unavailable / cannot open | Wrong port (the arm CDC is interface 1 / `MI_01`; the gripper CDC is interface 3 / `MI_03`), missing `pyserial`, or no permission on `/dev/ttyACM*` (add the user to `dialout`). |
+| `ConnectError`: serial port unavailable / cannot open | Wrong port (the arm CDC is interface 1 / `MI_01`; the gripper CDC is interface 3 / `MI_03`), or no permission on `/dev/ttyACM*` (add the user to `dialout`). |
 | `ImportError` mentioning pyserial | The channel is a serial one but the optional extra is not installed. Run `pip install "litegrip-python[serial]"`. |
 | `HardwareError` from `enable()` | The motor never reported `err == 1`. Check power, then `clear_fault()`. |
 | `close()` returns `ok=False` | The jaw parked further than `stop_tol` from the limit. The gap comes from `zero()` probing harder than `close()` presses, so raising `stop_lead_mm` barely moves it — check that the calibration describes the real travel, and raise `stop_tol` if the unit is genuinely parked on the stop. |
 | `travel_guard` is set | The runaway watch tripped: the jaw walked past the closed-side stop while a force was held — an empty `grasp()` does this when the stop is not where the calibration says. Check the calibration describes the real travel, and that nothing has removed the stop. The jaws are now outside the calibrated travel: `disable()`, push them back clear of the stop by hand, then `enable()`, before commanding anything else. |
-| A `can1` or serial channel's `load_calibration()` returns `False` | A no-argument load reads the factory file, which declares `channel: can0`, so `can1` and serial channels have no implicit source. Name a calibration with `path=` or `LITEGRIP_CALIB`; see [Using your own calibration file](#using-your-own-calibration-file). |
+| A `can1` unit's `load_calibration()` returns `False` | A no-argument load reads the factory file, which declares `channel: can0`, so this unit has no implicit source. Name its own file with `path=` or `LITEGRIP_CALIB`; see [Using your own calibration file](#using-your-own-calibration-file). |
 | The held force sags below the setpoint | You changed the hold gains, or something is back-driving the jaws faster than the feed-forward. `hold_kp` / `hold_kd` are deprecated and ignored. |
 | `import litegrip` loads older code than the checkout you are reading | An installed copy does not update itself across `git pull`. Check `litegrip.__file__`, or `pip install -e .` in the checkout. |
 
