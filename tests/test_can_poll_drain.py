@@ -149,3 +149,13 @@ class TestDrainIsBounded(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestDetectMstIdValidatesCanId(unittest.TestCase):
+
+    def test_non_int_can_id_raises_value_error_before_touching_transport(self):
+        controller = MotorController(QueueTransport([]))
+        for bad in ("0x08", 8.0, True, None):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    controller._detect_mst_id(bad)

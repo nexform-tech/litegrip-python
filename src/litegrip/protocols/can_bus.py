@@ -100,14 +100,28 @@ class LiteGripCAN:
 
         try:
             self._transport = _make_transport(self._channel, mode)
-            self._transport.open()
-        except OSError as e:
-            if is_serial_channel(self._channel):
-                raise ConnectError(f"串口 '{self._channel}' 不可用: {e}")
-            raise ConnectError(f"CAN 接口 '{self._channel}' 不可用: {e}")
+            try:
+                self._transport.open()
+            except OSError as e:
+                if is_serial_channel(self._channel):
+                    raise ConnectError(f"串口 '{self._channel}' 不可用: {e}")
+                raise ConnectError(f"CAN 接口 '{self._channel}' 不可用: {e}")
 
-        self._controller = MotorController(self._transport)
-        self._connected = True
+            self._controller = MotorController(self._transport)
+            self._connected = True
+        except BaseException:
+            # Release the transport on ANY failure (including Ctrl-C), so the
+            # exclusive serial handle / SLCAN owner are not leaked.
+            if self._transport is not None:
+                try:
+                    self._transport.close()
+                except Exception:
+                    pass
+            self._transport = None
+            self._controller = None
+            self._motor = None
+            self._connected = False
+            raise
         log.info("LiteGripCAN connected on %s (mode=%s)",
                  self._channel, self._transport.mode.name)
         return True
@@ -119,14 +133,22 @@ class LiteGripCAN:
             disable: Send a disable command first (default).  ``False``
                 leaves the motor enabled after the transport is closed.
         """
-        if not self._connected:
+        if (not self._connected and self._transport is None
+                and self._controller is None and self._motor is None):
             return
 
-        if self._initialized and disable:
+        # A registered motor may be enabled via enable()/clear_fault() as well
+        # as initialize(), so do not gate this on _initialized.  Sending a
+        # disable frame to an already-disabled motor is harmless/idempotent.
+        if disable and self._motor is not None:
             try:
-                self.disable()
-            except Exception:
-                pass
+                ok = self.disable()
+                if not ok:
+                    log.warning("disconnect: 发送失能帧失败（%s）",
+                                self._channel)
+            except Exception as exc:
+                log.warning("disconnect: 发送失能帧失败（%s）: %s",
+                            self._channel, exc)
 
         if self._controller:
             self._controller.close()
@@ -258,14 +280,18 @@ class LiteGripCAN:
             raise HardwareError("初始化失败：所有重试耗尽")
 
     def enable(self) -> bool:
-        """Send enable command only (no full init). Prefer initialize()."""
+        """Send enable command only (no full init). Prefer initialize().
+
+        Returns True only when the read-back status frame reports ``err == 1``
+        (actually enabled); ``err == 0`` means the enable did not take.
+        """
         if self._controller is None or self._motor is None:
             return False
         try:
             self._controller.enable(self._motor)
             self._controller.control_mit(self._motor, kp=0, kd=0, q=0)
             self._controller.poll(timeout_s=0.05)
-            return self._motor.error in (0, 1)
+            return self._motor.error == 1
         except Exception:
             return False
 
@@ -332,7 +358,7 @@ class LiteGripCAN:
             for _ in range(20):
                 ctrl.poll(timeout_s=0.01)
                 time.sleep(0.003)
-            if m.error in (0, 1):
+            if m.error == 1:
                 return True
 
             # Strategy 2: Full disable → clear → enable
@@ -347,7 +373,7 @@ class LiteGripCAN:
             for _ in range(20):
                 ctrl.poll(timeout_s=0.01)
                 time.sleep(0.003)
-            if m.error in (0, 1):
+            if m.error == 1:
                 return True
 
         return False

@@ -137,3 +137,60 @@ class TestDisconnectFlag(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestEnableAndClearFaultAreTruthful(unittest.TestCase):
+    """``enable()`` / ``clear_fault()`` 只有回读 err == 1 才算成功。"""
+
+    def test_enable_err_one_is_success(self):
+        can, _ = make_can([1])
+        self.assertTrue(can.enable())
+
+    def test_enable_err_zero_is_not_success(self):
+        can, motor = make_can([0])
+        self.assertFalse(can.enable())
+        self.assertEqual(motor.error, 0)
+
+    def test_clear_fault_err_one_is_success(self):
+        from unittest import mock
+        can, _ = make_can([1])
+        with mock.patch("litegrip.protocols.can_bus.time.sleep"):
+            self.assertTrue(can.clear_fault())
+
+    def test_clear_fault_err_zero_is_not_success(self):
+        from unittest import mock
+        can, _ = make_can([0])
+        with mock.patch("litegrip.protocols.can_bus.time.sleep"):
+            self.assertFalse(can.clear_fault())
+
+    def test_disconnect_after_enable_only_sends_disable(self):
+        can, _ = make_can([1])
+        self.assertTrue(can.enable())
+        ctrl = can._controller
+        ctrl.calls.clear()
+        can.disconnect()
+        self.assertIn("disable", ctrl.calls)
+        self.assertIn("close", ctrl.calls)
+
+    def test_disconnect_after_clear_fault_sends_disable(self):
+        from unittest import mock
+        can, _ = make_can([1])
+        with mock.patch("litegrip.protocols.can_bus.time.sleep"):
+            self.assertTrue(can.clear_fault())
+        ctrl = can._controller
+        ctrl.calls.clear()
+        can.disconnect()
+        self.assertIn("disable", ctrl.calls)
+        self.assertIn("close", ctrl.calls)
+
+    def test_disconnect_warns_when_disable_fails(self):
+        can, _ = make_can([1])
+        can._motor = FakeMotorState()
+        ctrl = can._controller
+        ctrl.disable = lambda motor: (_ for _ in ()).throw(RuntimeError("boom"))
+        ctrl.calls.clear()
+        with self.assertLogs("litegrip.can_bus", level="WARNING") as caught:
+            can.disconnect()
+        self.assertTrue(any("失能" in line or "disable" in line
+                            for line in caught.output), caught.output)
+        self.assertIn("close", ctrl.calls)

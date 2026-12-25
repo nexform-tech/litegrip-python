@@ -8,7 +8,9 @@ import json
 import logging
 import os
 import shutil
+import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -48,12 +50,19 @@ def _write_json(data, directory):
 
 @contextlib.contextmanager
 def _patched_calib_env(home):
-    """把 ``HOME`` 指到临时目录，屏蔽真机标定，并清掉 ``LITEGRIP_CALIB``。
+    """把平台 home 指到临时目录，屏蔽真机标定，并清掉 ``LITEGRIP_CALIB``。
 
-    两者是这台机器上仅有的两个隐式来源，清掉之后无参加载只剩出厂文件。
-    ``patch.dict`` 会整份快照环境，退出时把清掉的那把键也一并还原。
+    POSIX 读 ``HOME``，Windows 读 ``USERPROFILE``（回退 ``HOMEDRIVE`` +
+    ``HOMEPATH``），所以三者都改；``patch.dict`` 会整份快照环境，退出时把
+    清掉/新增的键一并还原。
     """
-    with mock.patch.dict(os.environ, {"HOME": home}, clear=False):
+    env = {
+        "HOME": home,
+        "USERPROFILE": home,
+        "HOMEDRIVE": "",
+        "HOMEPATH": "",
+    }
+    with mock.patch.dict(os.environ, env, clear=False):
         os.environ.pop("LITEGRIP_CALIB", None)
         yield
 
@@ -240,9 +249,9 @@ class TestPersistence(unittest.TestCase):
             _capture_warnings(lambda: LiteGrip("can0").load_calibration(path)),
             [])
 
-    def test_missing_required_key_raises(self):
+    def test_missing_required_key_raises_command_error(self):
         path = _write_json({"zero_position_rad": 0.1}, self.dir)
-        with self.assertRaises(KeyError):
+        with self.assertRaises(CommandError):
             LiteGrip("can0").load_calibration(path)
 
 
@@ -529,11 +538,11 @@ class TestPerChannelPaths(unittest.TestCase):
                 self.assertAlmostEqual(g.config.pos_closed_rad, 0.114)
                 self.assertAlmostEqual(g.config.rad_to_mm, 74.8)
 
-    def test_mismatched_env_calibration_warns_before_serial_factory_fallback(self):
-        """LITEGRIP_CALIB 指了别的通道：告警点名它，再回落到出厂标定。
+    def test_mismatched_env_calibration_warns_and_still_loads(self):
+        """LITEGRIP_CALIB 是用户显式点名的文件：通道不一致告警，但仍加载。
 
-        出厂文件在串口通道上是隐式来源；若被跳过的是用户显式指定的标定
-        （反装 / 另一行程），只记 INFO 再悄悄套用出厂值会把它藏起来。
+        它和 ``path=`` 一样是显式覆盖 —— 不能被通道字符串差异挡住、悄悄
+        回落到出厂标定。
         """
         local = self._seed("can0_only.json", {
             "channel": "can0", "calibrated": True,
@@ -544,7 +553,8 @@ class TestPerChannelPaths(unittest.TestCase):
                 g = LiteGrip("/dev/ttyACM1")
                 warnings = _capture_warnings(lambda: g.load_calibration())
                 self.assertTrue(g.config.calibrated)
-                self._assert_factory_geometry(g)
+                self.assertAlmostEqual(g.config.pos_closed_rad, 0.114)
+                self.assertAlmostEqual(g.config.rad_to_mm, 74.8)
                 named = [m for m in warnings if local in m]
                 self.assertTrue(named, warnings)
                 self.assertIn("LITEGRIP_CALIB", named[0])
@@ -703,6 +713,8 @@ class TestCalibPathSanitization(unittest.TestCase):
             self.assertEqual(os.path.dirname(path),
                              os.path.join(self.dir, ".litegrip"))
             self.assertNotIn("\\", os.path.basename(path))
+            self.assertEqual(os.path.basename(path),
+                             "COM10_calibration.json")
 
     def test_traversal_characters_cannot_escape_the_calibration_directory(self):
         with _patched_calib_env(self.dir):
@@ -888,20 +900,21 @@ class TestMasterIdIsNotPinned(unittest.TestCase):
 class TestGuidedCalibrationConsole(unittest.TestCase):
     """引导式标定的「按 Enter 确认」不能在 Windows 控制台把标定炸掉。"""
 
-    def test_windows_select_failure_is_treated_as_no_key(self):
-        """Windows select 只认 socket；对 stdin 抛 OSError 时不能冒到上层。"""
+    def test_posix_select_failure_is_treated_as_no_key(self):
+        """POSIX select 对 stdin 抛 OSError 时不能冒到上层。"""
 
         class _Tty(io.StringIO):
             def isatty(self):
                 return True
 
-        def win_select(*args, **kwargs):
+        def failing_select(*args, **kwargs):
             raise OSError(10038, "An operation was attempted on something "
                                  "that is not a socket")
 
-        with mock.patch.object(gripper_mod.sys, "stdin", _Tty()), \
+        with mock.patch.object(gripper_mod.sys, "platform", "linux"), \
+                mock.patch.object(gripper_mod.sys, "stdin", _Tty()), \
                 mock.patch.object(gripper_mod._select_mod, "select",
-                                  win_select):
+                                  failing_select):
             g, _fake = make_gripper(stops=True, start_rad=POS_OPEN_RAD)
             with contextlib.redirect_stdout(io.StringIO()):
                 data = g.calibrate_guided(
@@ -942,3 +955,381 @@ class TestLibraryDoesNotSilenceItsOwnLogs(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCalibrationChannelCanonicalization(unittest.TestCase):
+    """同一物理口的别名拼写必须归一到同一个标定身份与文件键。"""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def _seed(self, name, data):
+        path = os.path.join(self.dir, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(data, f)
+        return path
+
+    def test_windows_com_spellings_share_one_key(self):
+        with _patched_calib_env(self.dir):
+            expected = os.path.join(self.dir, ".litegrip",
+                                    "COM10_calibration.json")
+            for channel in ("COM10", "com10", r"\\.\COM10", r"\\.\com10",
+                            "slcan:COM10", "SLCAN:\\\\.\\COM10",
+                            "  COM10  "):
+                self.assertEqual(default_calib_path(channel), expected, channel)
+
+    def test_whitespace_and_trailing_dots_are_canonicalized(self):
+        with _patched_calib_env(self.dir):
+            expected = os.path.join(self.dir, ".litegrip",
+                                    "_dev_ttyACM1_calibration.json")
+            self.assertEqual(default_calib_path(" slcan: /dev/ttyACM1 "),
+                             expected)
+            self.assertEqual(default_calib_path("COM1."),
+                             os.path.join(self.dir, ".litegrip",
+                                          "COM1_calibration.json"))
+
+    def test_overlong_channel_key_is_capped_with_stable_hash(self):
+        with _patched_calib_env(self.dir):
+            long_a = "/dev/" + "x" * 300
+            long_b = "/dev/" + "x" * 299 + "y"
+            path_a = default_calib_path(long_a)
+            base = os.path.basename(path_a)
+            self.assertLessEqual(len(base), 100)
+            self.assertEqual(path_a, default_calib_path(long_a))
+            self.assertNotEqual(path_a, default_calib_path(long_b))
+
+    def test_env_channel_mismatch_comparison_is_canonical(self):
+        cases = [
+            ("com5", "COM5"),
+            ("/dev/ttyACM1", "slcan:/dev/ttyACM1"),
+            ("\\\\.\\COM10", "COM10"),
+            ("slcan:COM5", "COM5"),
+        ]
+        for saved_channel, instance_channel in cases:
+            with self.subTest(saved=saved_channel, instance=instance_channel):
+                path = self._seed(f"cal_{abs(hash(saved_channel))}.json", {
+                    "channel": saved_channel, "calibrated": True,
+                    "zero_position_rad": 0.114, "max_position_rad": -1.491,
+                    "rad_to_mm": 74.8})
+                with _patched_calib_env(self.dir):
+                    with mock.patch.dict(os.environ,
+                                         {"LITEGRIP_CALIB": path}):
+                        g = LiteGrip(instance_channel)
+                        warnings = _capture_warnings(
+                            lambda: g.load_calibration())
+                        self.assertTrue(g.config.calibrated)
+                        self.assertAlmostEqual(g.config.pos_closed_rad, 0.114)
+                        self.assertAlmostEqual(g.config.close_sign, 1.0)
+                        self.assertFalse(
+                            [m for m in warnings if "不一致" in m], warnings)
+
+    def test_path_channel_mismatch_comparison_is_canonical(self):
+        path = self._seed("alias.json", {
+            "channel": "/dev/ttyACM1", "calibrated": True,
+            "zero_position_rad": 0.114, "max_position_rad": -1.491,
+            "rad_to_mm": 74.8})
+        with _patched_calib_env(self.dir):
+            g = LiteGrip("slcan:/dev/ttyACM1")
+            warnings = _capture_warnings(lambda: g.load_calibration(path))
+            self.assertAlmostEqual(g.config.pos_closed_rad, 0.114)
+            self.assertFalse([m for m in warnings if "不一致" in m], warnings)
+
+
+class TestEnvCalibrationContract(unittest.TestCase):
+    """LITEGRIP_CALIB 是显式文件：空值当没设，坏文件不静默回落出厂。"""
+    setUp = TestCalibrationChannelCanonicalization.setUp
+    _seed = TestCalibrationChannelCanonicalization._seed
+    _assert_factory_geometry = TestPerChannelPaths._assert_factory_geometry
+
+    def test_blank_env_is_treated_as_unset_and_reports_local_file(self):
+        local = self._seed(os.path.join(".litegrip", "COM5_calibration.json"), {
+            "channel": "COM5", "calibrated": True,
+            "zero_position_rad": 0.114, "max_position_rad": -1.491,
+            "rad_to_mm": 74.8})
+        for blank in ("", "   ", "\t\n"):
+            with self.subTest(blank=repr(blank)):
+                with _patched_calib_env(self.dir):
+                    with mock.patch.dict(os.environ,
+                                         {"LITEGRIP_CALIB": blank}):
+                        self.assertEqual(
+                            default_calib_path("COM5"),
+                            os.path.join(self.dir, ".litegrip",
+                                         "COM5_calibration.json"))
+                        g = LiteGrip("COM5")
+                        warnings = _capture_warnings(
+                            lambda: g.load_calibration())
+                        self._assert_factory_geometry(g)
+                        self.assertTrue(any(local in m for m in warnings),
+                                        warnings)
+
+    def test_missing_env_file_warns_and_returns_false_without_factory(self):
+        missing = os.path.join(self.dir, "missing.json")
+        with _patched_calib_env(self.dir):
+            with mock.patch.dict(os.environ, {"LITEGRIP_CALIB": missing}):
+                g = LiteGrip("/dev/ttyACM1")
+                warnings = _capture_warnings(lambda: g.load_calibration())
+                self.assertFalse(g.config.calibrated)
+                self.assertNotAlmostEqual(g.config.pos_closed_rad, 0.029564)
+                self.assertTrue(any(missing in m for m in warnings), warnings)
+
+    def test_directory_env_returns_false_with_warning(self):
+        with _patched_calib_env(self.dir):
+            with mock.patch.dict(os.environ, {"LITEGRIP_CALIB": self.dir}):
+                g = LiteGrip("COM5")
+                warnings = _capture_warnings(lambda: g.load_calibration())
+                self.assertFalse(g.config.calibrated)
+                self.assertTrue(any(self.dir in m for m in warnings), warnings)
+
+    def test_invalid_json_env_returns_false_with_warning(self):
+        bad = os.path.join(self.dir, "bad.json")
+        with open(bad, "w") as f:
+            f.write("{not json")
+        with _patched_calib_env(self.dir):
+            with mock.patch.dict(os.environ, {"LITEGRIP_CALIB": bad}):
+                g = LiteGrip("COM5")
+                warnings = _capture_warnings(lambda: g.load_calibration())
+                self.assertFalse(g.config.calibrated)
+                self.assertTrue(any(bad in m for m in warnings), warnings)
+
+    def test_schema_invalid_env_returns_false_and_leaves_config_unchanged(self):
+        for payload in (
+            {"channel": "COM5", "zero_position_rad": 0.5,
+             "max_position_rad": -0.9, "rad_to_mm": "oops"},
+            {"channel": "COM5", "zero_position_rad": 0.5},
+            {},
+        ):
+            with self.subTest(payload=payload):
+                with _patched_calib_env(self.dir):
+                    g = LiteGrip("COM5")
+                    self.assertTrue(g.load_calibration())
+                    before = (g.config.pos_closed_rad, g.config.pos_open_rad,
+                              g.config.rad_to_mm, g.config.calibrated)
+                    bad = self._seed("bad_schema.json", payload)
+                    with mock.patch.dict(os.environ,
+                                         {"LITEGRIP_CALIB": bad}):
+                        warnings = _capture_warnings(
+                            lambda: g.load_calibration())
+                    self.assertEqual(
+                        (g.config.pos_closed_rad, g.config.pos_open_rad,
+                         g.config.rad_to_mm, g.config.calibrated), before)
+                    self.assertTrue(any(bad in m for m in warnings), warnings)
+
+    def test_missing_env_file_on_can1_returns_false(self):
+        missing = os.path.join(self.dir, "missing.json")
+        with _patched_calib_env(self.dir):
+            with mock.patch.dict(os.environ, {"LITEGRIP_CALIB": missing}):
+                self.assertFalse(LiteGrip("can1").load_calibration())
+
+
+class TestPathFallbackAndAtomicity(unittest.TestCase):
+    setUp = TestCalibrationChannelCanonicalization.setUp
+    _seed = TestCalibrationChannelCanonicalization._seed
+    _assert_factory_geometry = TestPerChannelPaths._assert_factory_geometry
+
+    def test_missing_path_on_can1_never_applies_the_factory_file(self):
+        missing = os.path.join(self.dir, "typo.json")
+        with _patched_calib_env(self.dir):
+            g = LiteGrip("can1")
+            warnings = _capture_warnings(
+                lambda: g.load_calibration(path=missing))
+            self.assertFalse(g.config.calibrated)
+            self.assertNotAlmostEqual(g.config.pos_closed_rad, 0.029564)
+            self.assertTrue(any(missing in m for m in warnings), warnings)
+
+    def test_missing_path_on_serial_falls_back_to_factory_and_keeps_channel(self):
+        missing = os.path.join(self.dir, "typo.json")
+        with _patched_calib_env(self.dir):
+            g = LiteGrip("COM5")
+            warnings = _capture_warnings(
+                lambda: g.load_calibration(path=missing))
+            self.assertTrue(g.config.calibrated)
+            self._assert_factory_geometry(g)
+            self.assertEqual(g.config.can_channel, "COM5")
+            self.assertTrue(any(missing in m for m in warnings), warnings)
+            self.assertFalse([m for m in warnings if "不一致" in m], warnings)
+
+    def test_directory_path_on_can1_warns_and_returns_false(self):
+        with _patched_calib_env(self.dir):
+            g = LiteGrip("can1")
+            warnings = _capture_warnings(
+                lambda: g.load_calibration(path=self.dir))
+            self.assertFalse(g.config.calibrated)
+            self.assertTrue(any(self.dir in m for m in warnings), warnings)
+
+    def test_path_malformed_schema_raises_command_error_and_is_atomic(self):
+        with _patched_calib_env(self.dir):
+            g = LiteGrip("can0")
+            self.assertTrue(g.load_calibration())
+            before = (g.config.pos_closed_rad, g.config.pos_open_rad,
+                      g.config.rad_to_mm, g.config.calibrated, g.can_id,
+                      g.mst_id)
+            bad_values = self._seed("bad_scale.json", {
+                "channel": "can0", "zero_position_rad": 0.5,
+                "max_position_rad": -0.9, "rad_to_mm": "oops"})
+            bad_missing = self._seed("bad_missing.json", {
+                "channel": "can0", "zero_position_rad": 0.5})
+            for bad in (bad_values, bad_missing):
+                with self.subTest(bad=bad):
+                    with self.assertRaises(CommandError):
+                        g.load_calibration(path=bad)
+                    self.assertEqual(
+                        (g.config.pos_closed_rad, g.config.pos_open_rad,
+                         g.config.rad_to_mm, g.config.calibrated, g.can_id,
+                         g.mst_id), before)
+
+    def test_path_relative_factory_spelling_keeps_serial_channel(self):
+        try:
+            rel = os.path.relpath(_FACTORY_CALIB, os.getcwd())
+        except ValueError:  # different drive on Windows
+            self.skipTest("factory path is on another drive")
+        with _patched_calib_env(self.dir):
+            g = LiteGrip("COM5")
+            warnings = _capture_warnings(lambda: g.load_calibration(path=rel))
+            self.assertTrue(g.config.calibrated)
+            self._assert_factory_geometry(g)
+            self.assertEqual(g.config.can_channel, "COM5")
+            self.assertFalse([m for m in warnings if "不一致" in m], warnings)
+
+    def test_factory_file_without_channel_keeps_serial_channel(self):
+        with open(_FACTORY_CALIB) as f:
+            data = json.load(f)
+        data.pop("channel", None)
+        path = self._seed("factory_nochannel.json", data)
+        with _patched_calib_env(self.dir):
+            g = LiteGrip("COM5")
+            self.assertTrue(g.load_calibration(path=path))
+            self.assertEqual(g.config.can_channel, "COM5")
+            self._assert_factory_geometry(g)
+
+    def test_serial_factory_inherits_identity_and_mode(self):
+        with _patched_calib_env(self.dir):
+            g = LiteGrip("COM5")
+            self.assertTrue(g.load_calibration())
+            self.assertEqual(g.can_id, 8)
+            self.assertEqual(g.mst_id, 24)
+            self.assertFalse(g.config.canfd_mode)
+            self.assertEqual(g.config.can_channel, "COM5")
+
+    def test_ignored_calib_listdir_error_does_not_abort_load(self):
+        os.makedirs(os.path.join(self.dir, ".litegrip"), exist_ok=True)
+        with _patched_calib_env(self.dir):
+            g = LiteGrip("COM5")
+            with mock.patch.object(gripper_mod._os, "listdir",
+                                   side_effect=PermissionError("denied")):
+                warnings = _capture_warnings(lambda: g.load_calibration())
+            self.assertTrue(g.config.calibrated)
+            self._assert_factory_geometry(g)
+            self.assertTrue(
+                any("无法读取标定目录" in m for m in warnings), warnings)
+
+    def test_save_warning_recognizes_matching_env_path(self):
+        path = os.path.join(self.dir, "cal.json")
+        with _patched_calib_env(self.dir):
+            g = LiteGrip("can0")
+            g.load_template("normal")
+            with mock.patch.dict(os.environ, {"LITEGRIP_CALIB": path}):
+                warnings = _capture_warnings(
+                    lambda: g.save_calibration(path))
+            joined = "\n".join(warnings)
+            self.assertIn("LITEGRIP_CALIB", joined)
+            self.assertIn("will read", joined)
+            self.assertNotIn("not read back on its own", joined)
+
+
+class TestGuidedCalibrationStdin(unittest.TestCase):
+    """引导式标定的 stdin 守卫：None / 已关闭 / EOF / Windows msvcrt。"""
+
+    def test_stdin_enter_pressed_with_stdin_none_is_false(self):
+        with mock.patch.object(gripper_mod.sys, "stdin", None):
+            self.assertFalse(gripper_mod._stdin_enter_pressed())
+
+    def test_stdin_enter_pressed_with_closed_stdin_is_false(self):
+        class _Closed(io.StringIO):
+            closed = True
+
+            def isatty(self):
+                raise ValueError("I/O operation on closed file")
+
+        with mock.patch.object(gripper_mod.sys, "stdin", _Closed()):
+            self.assertFalse(gripper_mod._stdin_enter_pressed())
+
+    def test_posix_eof_is_not_enter(self):
+        class _Tty(io.StringIO):
+            def isatty(self):
+                return True
+
+        tty = _Tty("")
+        with mock.patch.object(gripper_mod.sys, "platform", "linux"), \
+                mock.patch.object(gripper_mod.sys, "stdin", tty), \
+                mock.patch.object(gripper_mod._select_mod, "select",
+                                  lambda r, w, x, t: ([tty], [], [])):
+            self.assertFalse(gripper_mod._stdin_enter_pressed())
+
+    def test_guided_calibration_survives_stdin_none(self):
+        result = {}
+        with mock.patch.object(gripper_mod.sys, "stdin", None):
+            warnings = _capture_warnings(lambda: result.update(
+                data=self._guided_with_stdout_capture()[0]))
+        self.assertGreater(result["data"].travel_range, 0.0)
+        self.assertTrue(any("stdin" in m for m in warnings), warnings)
+
+    def test_guided_calibration_survives_closed_stdin(self):
+        class _Closed(io.StringIO):
+            closed = True
+
+            def isatty(self):
+                raise ValueError("I/O operation on closed file")
+
+        result = {}
+        with mock.patch.object(gripper_mod.sys, "stdin", _Closed()):
+            warnings = _capture_warnings(lambda: result.update(
+                data=self._guided_with_stdout_capture()[0]))
+        self.assertGreater(result["data"].travel_range, 0.0)
+        self.assertTrue(any("stdin" in m for m in warnings), warnings)
+
+    def _guided_with_stdout_capture(self):
+        g, _fake = make_gripper(stops=True, start_rad=POS_OPEN_RAD)
+        with contextlib.redirect_stdout(io.StringIO()):
+            data = g.calibrate_guided(
+                kp=20.0, step_rad=0.05, stall_cycles=3, max_iter=20,
+                tau_limit=2.0)
+        return data, g
+
+
+class TestGuidedCalibrationWindowsConsole(unittest.TestCase):
+    """Windows 分支用假 ``sys.platform`` + 假 ``msvcrt`` 覆盖。"""
+
+    def _call(self, kbhit, getwch):
+        mod = types.ModuleType("msvcrt")
+        mod.kbhit = kbhit
+        mod.getwch = getwch
+        with mock.patch.object(gripper_mod.sys, "platform", "win32"), \
+                mock.patch.dict(sys.modules, {"msvcrt": mod}):
+            return gripper_mod._stdin_enter_pressed()
+
+    def test_msvcrt_no_key_is_false(self):
+        def fail():
+            raise AssertionError("getwch must not be called without kbhit")
+        self.assertFalse(self._call(lambda: False, fail))
+
+    def test_msvcrt_enter_confirm_and_other_key(self):
+        keys = iter(["a", "\r", "\n"])
+        mod = types.ModuleType("msvcrt")
+        mod.kbhit = lambda: True
+        mod.getwch = lambda: next(keys)
+        with mock.patch.object(gripper_mod.sys, "platform", "win32"), \
+                mock.patch.dict(sys.modules, {"msvcrt": mod}):
+            self.assertEqual(
+                [gripper_mod._stdin_enter_pressed() for _ in range(3)],
+                [False, True, True])
+
+    def test_msvcrt_errors_are_treated_as_no_key(self):
+        def raise_oserror():
+            raise OSError("no console")
+        self.assertFalse(self._call(raise_oserror, lambda: "\r"))
+
+        def raise_valueerror():
+            raise ValueError("closed")
+        self.assertFalse(self._call(lambda: True, raise_valueerror))

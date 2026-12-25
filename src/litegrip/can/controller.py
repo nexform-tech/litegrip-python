@@ -379,6 +379,8 @@ class MotorController:
         Note: detection must see frames on IDs not yet known, so any active
         RX id-filter is cleared for the duration and restored afterward.
         """
+        if isinstance(can_id, bool) or not isinstance(can_id, int):
+            raise ValueError(f"非法 CAN ID: {can_id!r}（必须是 int）")
         can_id_low = can_id & 0x0F
 
         # Clear any active RX filter so detection can see frames on the

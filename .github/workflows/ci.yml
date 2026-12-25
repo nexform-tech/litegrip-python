@@ -22,10 +22,15 @@
 # check that never reports, blocking every merge.
 #
 # A separate `windows` job guards the slcan/Windows promise: importing litegrip
-# must not depend on POSIX-only modules (``fcntl``), and the serial transport and
-# backend selection must pass on a Windows runner.  It is a focused smoke suite:
-# the full suite patches ``HOME`` for calibration tests, which the focused job
-# avoids.
+# must not depend on POSIX-only modules (``fcntl``), and the serial transport,
+# backend selection, calibration (through an isolated HOME/USERPROFILE) and
+# iface-MTU helpers must pass on a Windows runner.  The full suite still has
+# unrelated POSIX assumptions (e.g. os.pipe + select in test_transport_send), so
+# this job runs the Windows-relevant modules rather than everything.
+#
+# Windows timing note: the 200 Hz control stream needs Python 3.11+ on Windows
+# (earlier releases quantize ``time.sleep`` to the ~15.6 ms system tick).  The
+# runner uses 3.12.
 name: CI
 
 on:
@@ -132,5 +137,9 @@ jobs:
         env:
           PYTHONPATH: src
 
-      - name: Run serial and backend-selection smoke tests
-        run: python -m pytest tests/test_slcan_transport.py tests/test_backend_selection.py -q
+      - name: Run serial, backend-selection, calibration and MTU tests
+        run: |
+          python -m pytest tests/test_slcan_transport.py tests/test_backend_selection.py tests/test_calibration.py tests/test_iface_mtu.py -q
+
+      - name: Run calibration tests with the stdlib unittest runner
+        run: python -m unittest discover -s tests -t tests -p "test_calibration.py" -v

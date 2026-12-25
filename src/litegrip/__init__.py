@@ -2,8 +2,8 @@
 two-finger hand.
 
 Built on the Damiao motor MIT protocol over classic CAN: SocketCAN on Linux
-(`can0`) or the slcan ASCII protocol over a USB CDC serial port on Linux,
-Windows and macOS (optional ``pyserial``).  Zero required dependencies — the
+(`can0`) or the slcan ASCII protocol over a USB CDC serial port on Linux and
+Windows 10/11 (optional ``pyserial``).  Zero required dependencies — the
 base install uses only Python's standard library — and no damiao_socketcan or
 robot-arm libraries.
 

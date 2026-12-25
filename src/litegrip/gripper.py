@@ -23,6 +23,7 @@ Example::
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import math
 import os as _os
@@ -162,47 +163,78 @@ def _scale_from_travel(config: GripperConfig, travel_rad: float) -> float:
             / travel_rad)
 
 
+#: Cap for a sanitized channel key (plus ``_calibration.json`` and room for the
+#: path) so a very long device path cannot exceed NAME_MAX / Windows MAX_PATH.
+_MAX_CALIB_KEY_LEN = 80
+_WINDOWS_COM_RE = re.compile(r"^COM\d+\Z", re.IGNORECASE)
+
+
+def _canonical_calib_channel(channel: str) -> str:
+    """Canonical channel identity used for calibration comparison and keys.
+
+    Whitespace and a case-insensitive ``slcan:`` prefix are stripped; a
+    Windows ``\\\\.\\COMx`` device path loses its ``\\\\.\\`` prefix and ``COMx``
+    is upper-cased; trailing dots are stripped.  ``COM5``, ``com5``,
+    ``\\\\.\\COM5`` and ``slcan:COM5`` are therefore the same port, as are
+    ``/dev/ttyACM1`` and ``slcan:/dev/ttyACM1``.
+    """
+    text = (channel or "").strip()
+    if text[:len("slcan:")].lower() == "slcan:":
+        text = text[len("slcan:"):].strip()
+    if text.startswith("\\\\.\\"):
+        text = text[4:]
+    text = text.rstrip(".").strip()
+    if _WINDOWS_COM_RE.match(text):
+        text = text.upper()
+    return text
+
+
 def _calib_channel_key(channel: str) -> str:
     """A channel string → the filename-safe key used in ``~/.litegrip``.
 
     ``can0`` / ``can1`` are already safe and keep their historical names.
-    Serial channels are device paths (``/dev/ttyACM1``, ``slcan:/dev/ttyACM1``,
-    ``\\\\.\\COM10``); a leading ``slcan:`` prefix (matched case-insensitively,
-    like the transport) is dropped, then every character outside
-    ``[A-Za-z0-9._-]`` becomes ``_``, so the key is always a single path
-    component under ``~/.litegrip``.
+    Serial channels are canonicalized (:func:`_canonical_calib_channel`), then
+    every character outside ``[A-Za-z0-9._-]`` becomes ``_``, so the key is
+    always a single path component under ``~/.litegrip``.  Trailing dots are
+    removed and keys longer than :data:`_MAX_CALIB_KEY_LEN` are truncated with
+    a short content hash.
     """
-    key = channel.strip()
-    if key[:len("slcan:")].lower() == "slcan:":
-        key = key[len("slcan:"):].strip()
+    key = _canonical_calib_channel(channel)
     key = re.sub(r"[^A-Za-z0-9._-]", "_", key)
-    return key or "channel"
+    key = key.rstrip(".") or "channel"
+    if len(key) > _MAX_CALIB_KEY_LEN:
+        digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:8]
+        key = key[:_MAX_CALIB_KEY_LEN - 9] + "_" + digest
+    return key
 
 
 def default_calib_path(channel: str = DefaultParams.CAN_CHANNEL) -> str:
     """Where a calibration for *channel* is saved, and how to name it back.
 
     One gripper per channel, one file per channel —
-    ``~/.litegrip/<key>_calibration.json``, where ``<key>`` is the channel
-    made filename-safe (:func:`_calib_channel_key`).  A single shared file let
-    two grippers on one machine (``can0`` / ``can1``, both at CAN ID 0x08)
-    overwrite each other's direction and travel.  ``can0`` / ``can1`` / ``COM5``
-    keep their names; a serial path like ``/dev/ttyACM1`` becomes
-    ``_dev_ttyACM1`` (``slcan:/dev/ttyACM1`` names the same port, so the same
-    file), and a path separator can never escape ``~/.litegrip``.
+    ``~/.litegrip/<key>_calibration.json``, where ``<key>`` is the canonical
+    channel made filename-safe (:func:`_calib_channel_key`).  A single shared
+    file let two grippers on one machine (``can0`` / ``can1``, both at CAN ID
+    0x08) overwrite each other's direction and travel.  ``can0`` / ``can1`` /
+    ``COM5`` keep their names; a serial path like ``/dev/ttyACM1`` becomes
+    ``_dev_ttyACM1`` (``slcan:/dev/ttyACM1`` and ``/dev/ttyACM1`` name the same
+    port, so the same file), ``\\\\.\\COM10`` / ``com10`` / ``slcan:COM10`` all
+    become ``COM10``, and a path separator can never escape ``~/.litegrip``.
 
     This is :meth:`LiteGrip.save_calibration`'s destination.  It is *not* what
     a no-argument :meth:`LiteGrip.load_calibration` reads: that reads the
-    factory file alone.  Feed the saved path back explicitly, or set
-    ``LITEGRIP_CALIB`` to it.  On Windows, a COM number can change when the
-    board is replugged, which changes the default path — pass ``path=`` or
-    set ``LITEGRIP_CALIB`` when the calibration must follow the device.
+    factory file alone unless ``LITEGRIP_CALIB`` is set.  Feed the saved path
+    back explicitly, or set ``LITEGRIP_CALIB`` to it.  On Windows, a COM number
+    can change when the board is replugged, which changes the default path —
+    pass ``path=`` or set ``LITEGRIP_CALIB`` when the calibration must follow
+    the device.
 
-    ``LITEGRIP_CALIB``, when set, overrides this with one explicit path for
-    every channel.  ``HOME`` and the env var are read per call, so a caller
-    (or a test) can redirect them.
+    ``LITEGRIP_CALIB``, when set to a non-blank path, overrides this with one
+    explicit file for every channel.  The platform home directory (``HOME`` on
+    POSIX, ``USERPROFILE`` on Windows) and the env var are read per call, so a
+    caller (or a test) can redirect them.
     """
-    env = _os.environ.get("LITEGRIP_CALIB")
+    env = (_os.environ.get("LITEGRIP_CALIB") or "").strip()
     if env:
         return env
     key = _calib_channel_key(channel)
@@ -259,11 +291,16 @@ def _ignored_calib_files(channel: str) -> List[str]:
     all).
     """
     directory = _os.path.join(_os.path.expanduser("~"), ".litegrip")
-    if not _os.path.isdir(directory):
+    try:
+        if not _os.path.isdir(directory):
+            return []
+        names = sorted(_os.listdir(directory))
+    except OSError as exc:
+        log.warning("无法读取标定目录 %s：%s", directory, exc)
         return []
     key = _calib_channel_key(channel)
     ignored = []
-    for name in sorted(_os.listdir(directory)):
+    for name in names:
         if not name.endswith(".json"):
             continue
         if name == _os.path.basename(_LEGACY_CALIB_PATH) or name.startswith(f"{key}_"):
@@ -291,6 +328,119 @@ def _warn_ignored_local_calibrations(channel: str) -> None:
 log = logging.getLogger("litegrip")
 
 
+def _stdin_is_tty() -> bool:
+    """True only when ``sys.stdin`` exists, is open and is a terminal."""
+    stdin = sys.stdin
+    if stdin is None or getattr(stdin, "closed", False):
+        return False
+    try:
+        return bool(stdin.isatty())
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def _same_path(a: str, b: str) -> bool:
+    """True when *a* and *b* name the same file (symlinks / relative paths)."""
+    try:
+        if _os.path.exists(a) and _os.path.exists(b) and _os.path.samefile(a, b):
+            return True
+    except OSError:
+        pass
+    try:
+        return _os.path.realpath(a) == _os.path.realpath(b)
+    except OSError:
+        return a == b
+
+
+def _is_factory_calib(path: str) -> bool:
+    """True when *path* resolves to the shipped factory calibration file."""
+    return _same_path(path, _FACTORY_CALIB)
+
+
+def _validate_calibration_data(data, source: str) -> dict:
+    """Validate a calibration JSON object into a fully converted result.
+
+    Raises:
+        CommandError: the object is malformed (missing / non-numeric /
+            non-finite required geometry, zero travel, bad optional field).
+    """
+    if not isinstance(data, dict):
+        raise CommandError(f"标定文件 {source} 必须是一个 JSON 对象")
+
+    def req_float(key: str) -> float:
+        if key not in data:
+            raise CommandError(f"标定文件 {source} 缺少必需字段 {key!r}")
+        try:
+            value = float(data[key])
+        except (TypeError, ValueError) as exc:
+            raise CommandError(
+                f"标定文件 {source} 的 {key!r} 不是数值：{data[key]!r}") from exc
+        if not math.isfinite(value):
+            raise CommandError(
+                f"标定文件 {source} 的 {key!r} 不是有限数：{data[key]!r}")
+        return value
+
+    pos_closed = req_float("zero_position_rad")
+    pos_open = req_float("max_position_rad")
+    rad_to_mm = req_float("rad_to_mm")
+    if pos_closed == pos_open:
+        raise CommandError(
+            f"标定文件 {source} 的 zero_position_rad 与 max_position_rad "
+            "重合（行程为 0）")
+    if rad_to_mm <= 0:
+        raise CommandError(
+            f"标定文件 {source} 的 rad_to_mm 必须为正：{rad_to_mm!r}")
+
+    optional: dict = {}
+    for key in ("kp", "kd", "grasp_torque_threshold", "work_stroke_mm"):
+        if key in data:
+            try:
+                value = float(data[key])
+            except (TypeError, ValueError) as exc:
+                raise CommandError(
+                    f"标定文件 {source} 的 {key!r} 不是数值：{data[key]!r}"
+                ) from exc
+            if not math.isfinite(value):
+                raise CommandError(
+                    f"标定文件 {source} 的 {key!r} 不是有限数：{data[key]!r}")
+            optional[key] = value
+
+    if "channel" in data:
+        if not isinstance(data["channel"], str):
+            raise CommandError(
+                f"标定文件 {source} 的 'channel' 必须是字符串")
+        optional["can_channel"] = data["channel"]
+    if "canfd_mode" in data:
+        optional["canfd_mode"] = data["canfd_mode"]
+
+    can_id = None
+    mst_id = None
+    for key, bucket in (("can_id", "can_id"), ("mst_id", "mst_id")):
+        if key in data:
+            try:
+                value = int(data[key])
+            except (TypeError, ValueError) as exc:
+                raise CommandError(
+                    f"标定文件 {source} 的 {key!r} 不是整数：{data[key]!r}"
+                ) from exc
+            optional[bucket] = value
+            if value:
+                if key == "can_id":
+                    can_id = value
+                else:
+                    mst_id = value
+
+    return {
+        "pos_closed_rad": pos_closed,
+        "pos_open_rad": pos_open,
+        "rad_to_mm": rad_to_mm,
+        "calibrated": bool(data.get("calibrated", True)),
+        "optional": optional,
+        "can_id": can_id,
+        "mst_id": mst_id,
+    }
+
+
 def _stdin_enter_pressed() -> bool:
     """Non-blocking "did the user press Enter on stdin?" check.
 
@@ -298,7 +448,7 @@ def _stdin_enter_pressed() -> bool:
     sockets only (``OSError``/WinError 10038), so there it polls the console
     with ``msvcrt.kbhit()``.  A console that cannot be polled is treated as
     "no key", never as an error: guided calibration can still stop on stall
-    or torque.
+    or torque.  EOF on stdin is not a keypress.
     """
     if sys.platform == "win32":
         try:
@@ -311,13 +461,19 @@ def _stdin_enter_pressed() -> bool:
             return msvcrt.getwch() in ("\r", "\n")
         except (OSError, ValueError):
             return False
+    stdin = sys.stdin
+    if stdin is None or getattr(stdin, "closed", False):
+        return False
     try:
-        r, _, _ = _select_mod.select([sys.stdin], [], [], 0)
-    except (OSError, ValueError):
+        r, _, _ = _select_mod.select([stdin], [], [], 0)
+    except (OSError, ValueError, TypeError):
         return False
     if r:
-        sys.stdin.readline()
-        return True
+        try:
+            line = stdin.readline()
+        except (OSError, ValueError):
+            return False
+        return line != ""
     return False
 
 
@@ -490,6 +646,8 @@ class LiteGrip:
         """Open CAN bus and register the gripper motor.
 
         If *mst_id* was ``None`` at construction, it is auto-detected here.
+        Any failure after the transport was opened (including Ctrl-C) releases
+        it before re-raising, so the serial port / SLCAN owner are not leaked.
         """
         if self._connected:
             return True
@@ -516,10 +674,20 @@ class LiteGrip:
             self._status_flags = GripperStatus.NONE
             log.info("LiteGrip connected: %s", self)
             return True
-        except (ConnectError, ImportError):
-            raise
-        except Exception as e:
-            raise ConnectError(f"连接失败: {e}")
+        except BaseException as e:
+            if self._can is not None:
+                try:
+                    self._can.disconnect(disable=False)
+                except Exception:
+                    pass
+                self._can = None
+            self._connected = False
+            # BaseException (Ctrl-C, SystemExit, ...) and our own typed
+            # errors keep their original type; ordinary failures are wrapped.
+            if not isinstance(e, Exception) or isinstance(
+                    e, (ConnectError, ImportError)):
+                raise
+            raise ConnectError(f"连接失败: {e}") from e
 
     def disconnect(self) -> None:
         """Close the CAN transport.
@@ -637,19 +805,33 @@ class LiteGrip:
                 f"故障清除失败: {describe_error(err)} (错误码 0x{err:X})",
                 error_code=err,
             )
+        err = self._can.get_error()
+        if err != 1:
+            log.warning("故障清除后回读未使能（err=%d），不标记为已使能", err)
+            return False
         self._enabled = True
         self._status_flags |= GripperStatus.ENABLED
         return True
 
-    def stop(self) -> None:
+    def stop(self) -> bool:
         """Emergency stop — send zero-torque MIT frame.
 
         Does NOT disable the motor; the motor stays enabled but exerts
         zero torque so it can be back-driven.
+
+        Returns:
+            True only when the zero-torque frame was actually sent; False when
+            not connected/enabled or the send failed (the reason is kept in
+            :attr:`last_send_error` when available).
         """
-        if self._can is not None and self._enabled:
-            self._can.control_mit(q_target=0, kp=0, kd=0)
-            self._can.update_state(timeout_s=0.02)
+        if self._can is None or not self._enabled:
+            return False
+        sent = self._can.control_mit(q_target=0, kp=0, kd=0)
+        if sent:
+            self._last_send_error = None
+        else:
+            self._last_send_error = getattr(self._can, "last_send_error", None)
+        return bool(sent)
 
     def send_mit_frame(
         self,
@@ -1004,6 +1186,11 @@ class LiteGrip:
         print()
         print("  夹爪将自动缓慢移动。到达极限时按 Enter 确认。")
 
+        stdin_pollable = _stdin_is_tty()
+        if not stdin_pollable:
+            log.warning("引导式标定：stdin 不可用或不是终端，Enter 确认已禁用；"
+                        "只靠堵转检测 / 力矩上限停止探测。")
+
         s = self._config.close_sign
         print(f"  方向：闭合时 rad {'增大' if s > 0 else '减小'}（由当前标定限位推出）")
         print()
@@ -1030,7 +1217,7 @@ class LiteGrip:
 
                 # Non-blocking keyboard check
                 hit_enter = False
-                if sys.stdin.isatty():
+                if stdin_pollable:
                     hit_enter = _stdin_enter_pressed()
 
                 print(f"    [{i}] pos={new_pos:.4f} rad  d={delta:.5f}  "
@@ -1171,10 +1358,17 @@ class LiteGrip:
         with open(path, "w") as f:
             json.dump(data, f, indent=2)
         log.info("Calibration saved to %s", path)
-        log.warning(
-            "The factory calibration stays the standard value, so this file is "
-            "not read back on its own. To use it: load_calibration(path=%r), or "
-            "LITEGRIP_CALIB=%s.", path, path)
+        env = (_os.environ.get("LITEGRIP_CALIB") or "").strip()
+        if env and _same_path(env, path):
+            log.warning(
+                "Calibration saved to %s. LITEGRIP_CALIB already names this "
+                "file, so load_calibration() will read it on this channel.",
+                path)
+        else:
+            log.warning(
+                "The factory calibration stays the standard value, so this file is "
+                "not read back on its own. To use it: load_calibration(path=%r), or "
+                "LITEGRIP_CALIB=%s.", path, path)
         return path
 
     def load_calibration(self, path: Optional[str] = None,
@@ -1188,22 +1382,29 @@ class LiteGrip:
           Strict: if that template cannot be read this raises instead of
           falling back to the factory file.
         * ``path=...`` — an explicit file, which may be anywhere (including a
-          template's path).  Falls back to the built-in factory calibration
-          if it cannot be read, and may still return True when it does.
-        * neither — the factory calibration the SDK ships, and nothing else.
-          A calibration measured on this machine is never picked up by
-          accident: name it with ``path=``, or point ``LITEGRIP_CALIB`` at it
-          (the env var is read here, ahead of the factory file).
-
-          The factory file declares ``channel: can0``.  A serial (slcan)
-          channel reaches the same shipped unit on the same board, so the
-          no-argument load applies it there too.  A ``can1`` unit gets nothing
-          from a no-argument load — it fails loudly rather than silently
-          adopting ``can0``'s calibration.  Give it a calibration with
-          ``path=`` or ``LITEGRIP_CALIB``.
+          template's path).  A channel mismatch only warns.  If the file is
+          missing/unreadable it logs a warning and falls back to the shipped
+          factory file only when that file is applicable to this channel
+          (``can0`` or a serial channel, never e.g. ``can1``); a malformed
+          JSON schema raises :class:`CommandError`.  The load is atomic: a
+          failed load leaves :attr:`config` unchanged.
+        * neither — if ``LITEGRIP_CALIB`` is set to a non-blank path, that
+          explicit file is loaded (channel mismatch only warns).  If it is
+          set but unreadable or malformed, a warning names it and the load
+          returns ``False`` without falling back to the factory file.  A
+          blank value is treated as unset.  Otherwise the shipped factory
+          calibration is read alone: it applies to ``can0`` and serial
+          channels, while ``can1`` returns ``False`` rather than adopting
+          ``can0``'s calibration.
 
           Any file in ``~/.litegrip`` that this load passed over is named in a
           warning, with the call that would use it.
+
+        Channel identity is canonicalized for comparison: the ``slcan:``
+        prefix (case-insensitive), surrounding whitespace, Windows
+        ``\\\\.\\COMx`` / COM case and trailing dots are ignored, so
+        ``COM5`` == ``com5`` == ``\\\\.\\COM5`` == ``slcan:COM5`` and
+        ``/dev/ttyACM1`` == ``slcan:/dev/ttyACM1``.
 
         Call this after :meth:`connect` but before :meth:`enable`.
 
@@ -1220,7 +1421,8 @@ class LiteGrip:
 
         Raises:
             CommandError: both *path* and *template* given, an unknown
-                template name, or a readable-but-missing template file.
+                template name, an unreadable template, or a malformed
+                calibration file selected by ``path=`` / ``template=``.
         """
         import json
 
@@ -1229,66 +1431,77 @@ class LiteGrip:
                 "load_calibration() 的 path 与 template 只能给一个：path 是显式"
                 "文件，template 是 CALIB_TEMPLATES 里的名字。")
 
+        source_kind = "factory"
+        strict = False
+        explicit_source = False
+        allow_factory_fallback = False
+        report_ignored_local = False
+        sources: List[str] = []
+
         if template is not None:
             sources = [_resolve_template(template)]
+            source_kind = "template"
             strict = True
-            skip_other_channels = False
-            report_ignored_local = False
+            explicit_source = True
         elif path is not None:
             sources = [path, _FACTORY_CALIB]
-            strict = False
-            skip_other_channels = False
-            report_ignored_local = False
+            source_kind = "path"
+            explicit_source = True
+            allow_factory_fallback = True
         else:
             # 出厂标定是这台夹爪的标准值。本机文件一律要显式点名才读 ——
             # 一个来路不明的遗留文件不该悄悄盖过它。
-            env = _os.environ.get("LITEGRIP_CALIB")
-            sources = _dedupe([p for p in (env, _FACTORY_CALIB) if p])
-            strict = False
-            skip_other_channels = True
-            report_ignored_local = env is None
+            env = (_os.environ.get("LITEGRIP_CALIB") or "").strip()
+            if env:
+                sources = [env]
+                source_kind = "env"
+                explicit_source = True
+            else:
+                sources = [_FACTORY_CALIB]
+                source_kind = "factory"
+                report_ignored_local = True
 
-        data = None
-        loaded_from: str = ""
-        for src in sources:
+        chosen = None
+        loaded_from = ""
+        for idx, src in enumerate(sources):
+            is_primary = idx == 0
             try:
                 with open(src, "r") as f:
                     candidate = json.load(f)
-            except (FileNotFoundError, json.JSONDecodeError):
+            except (OSError, ValueError) as exc:
+                if strict:
+                    raise CommandError(
+                        f"标定模板 {template!r} 读不出来（{src}）。不作出厂"
+                        f"回退 —— 出厂文件的限位方向未必与所点名的模板一致。"
+                    ) from exc
+                if explicit_source:
+                    log.warning("无法读取标定文件 %s：%s", src, exc)
+                    if not allow_factory_fallback:
+                        break
                 continue
-            if skip_other_channels:
-                file_channel = candidate.get("channel")
-                factory_for_serial = (
-                    src == _FACTORY_CALIB
-                    and is_serial_channel(self._channel)
-                )
+
+            # The factory file is implicit only for its own channel and for
+            # serial channels; as a fallback it must obey the same channel
+            # guard as a no-argument load (never apply can0's factory to can1).
+            if (_is_factory_calib(src)
+                    and (source_kind == "factory" or not is_primary)):
+                file_channel = (candidate.get("channel")
+                                if isinstance(candidate, dict) else None)
                 if (file_channel and self._channel
-                        and file_channel != self._channel
-                        and not factory_for_serial):
-                    if src == _FACTORY_CALIB:
-                        log.info("跳过 %s：它声明的 channel=%s 不是本实例的 %s",
-                                 src, file_channel, self._channel)
-                    else:
-                        # Explicitly named LITEGRIP_CALIB for another channel:
-                        # do not let the factory fallback (or the failure on
-                        # can1) hide that a user-supplied calibration pointing
-                        # at this gripper was skipped.
-                        log.warning(
-                            "跳过 LITEGRIP_CALIB=%s：它声明的 channel=%s 不是"
-                            "本实例的 channel=%s；不会套用这份标定"
-                            "（继续尝试出厂标定，can1 等没有隐式来源的通道"
-                            "则会加载失败）。若这是这台夹爪的标定，请把文件"
-                            "里的 channel 改成 %s，或用 path= 显式加载。",
-                            src, file_channel, self._channel, self._channel)
+                        and _canonical_calib_channel(file_channel)
+                        != _canonical_calib_channel(self._channel)
+                        and not is_serial_channel(self._channel)):
+                    log.info("跳过 %s：它声明的 channel=%s 不是本实例的 %s",
+                             src, file_channel, self._channel)
                     continue
-            data = candidate
+            chosen = candidate
             loaded_from = src
             break
 
         if report_ignored_local:
             _warn_ignored_local_calibrations(self._channel)
 
-        if data is None:
+        if chosen is None:
             if strict:
                 raise CommandError(
                     f"标定模板 {template!r} 读不出来（{sources[0]}）。不作出厂"
@@ -1298,61 +1511,50 @@ class LiteGrip:
                         ", ".join(sources))
             return False
 
+        try:
+            parsed = _validate_calibration_data(chosen, loaded_from)
+        except CommandError as exc:
+            if source_kind == "env":
+                log.warning("LITEGRIP_CALIB=%s 无法使用：%s；"
+                            "不会回落到出厂标定。", loaded_from, exc)
+                return False
+            raise
+
         log.info("Calibration loaded from %s", loaded_from)
 
-        self._config.pos_closed_rad = float(data["zero_position_rad"])
-        self._config.pos_open_rad = float(data["max_position_rad"])
-        self._config.rad_to_mm = float(data["rad_to_mm"])
-
-        # Optional fields (present in newer calibration files)
-        factory_for_serial = (
-            loaded_from == _FACTORY_CALIB
-            and is_serial_channel(self._channel)
-        )
-        for key, attr in [
-            ("can_id", "can_id"),
-            ("mst_id", "mst_id"),
-            ("channel", "can_channel"),
-            ("canfd_mode", "canfd_mode"),
-            ("kp", "kp"),
-            ("kd", "kd"),
-            ("grasp_torque_threshold", "grasp_torque_threshold"),
-            ("work_stroke_mm", "work_stroke_mm"),
-        ]:
-            if key not in data:
-                continue
-            if key == "channel" and factory_for_serial:
-                # The factory file names ``can0``; on a serial instance the
-                # channel identity is the serial port, not the file's default.
-                self._config.can_channel = self._channel
-                continue
-            setattr(self._config, attr, data[key])
-
-        # Older calibration files predate the flag and always came from a real
-        # calibration run, so absence means calibrated.
-        self._config.calibrated = bool(data.get("calibrated", True))
-
-        # The channel is the only thing that tells two grippers apart when both
-        # sit at CAN ID 0x08, so a file that names another channel is worth
-        # flagging — but it is not fatal, since older files may omit the key.
-        # The shipped factory file naming ``can0`` is expected on a serial
-        # channel (same board, same shipped unit), so it is not a mismatch.
-        file_channel = data.get("channel")
+        instance_is_serial = is_serial_channel(self._channel)
+        factory_for_serial = (_is_factory_calib(loaded_from)
+                              and instance_is_serial)
+        file_channel = chosen.get("channel")
         if (file_channel and self._channel
-                and file_channel != self._channel
+                and _canonical_calib_channel(file_channel)
+                != _canonical_calib_channel(self._channel)
                 and not factory_for_serial):
-            log.warning("标定文件的 channel=%s 与本实例的 %s 不一致 —— "
+            source_label = (f"LITEGRIP_CALIB={loaded_from}"
+                            if source_kind == "env" else loaded_from)
+            log.warning("标定文件 %s 的 channel=%s 与本实例的 %s 不一致 —— "
                         "同一台电脑上多台夹爪共用 CAN ID 时，通道是唯一身份键，"
-                        "确认没有指错文件。", file_channel, self._channel)
+                        "确认没有指错文件。", source_label, file_channel,
+                        self._channel)
 
-        # Also update instance-level IDs if present.  A falsy value counts as
-        # "unknown", not as ID 0: files written before this SDK started omitting
-        # an unset mst_id (and hand-edited ones) may carry ``"mst_id": 0``, which
-        # would otherwise pin the CAN RX filter to 0x000 and drop every reply.
-        if data.get("can_id"):
-            self._can_id = int(data["can_id"])
-        if data.get("mst_id"):
-            self._mst_id = int(data["mst_id"])
+        updates = parsed["optional"]
+        if instance_is_serial:
+            # The factory file declares channel: can0, but a serial instance
+            # must keep its actual port (also when a factory file omits key).
+            updates["can_channel"] = self._channel
+
+        # Commit only after every field has been validated and converted, so
+        # a malformed file leaves config and identity untouched.
+        self._config.pos_closed_rad = parsed["pos_closed_rad"]
+        self._config.pos_open_rad = parsed["pos_open_rad"]
+        self._config.rad_to_mm = parsed["rad_to_mm"]
+        for attr, value in updates.items():
+            setattr(self._config, attr, value)
+        self._config.calibrated = parsed["calibrated"]
+        if parsed["can_id"] is not None:
+            self._can_id = parsed["can_id"]
+        if parsed["mst_id"] is not None:
+            self._mst_id = parsed["mst_id"]
 
         s = self._config.close_sign
         log.info("Calibration loaded from %s: range=%.1f mm，方向=%s",

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import importlib
 import sys
+import threading
 import time
 import types
 
@@ -21,8 +22,9 @@ from litegrip.can.slcan import SlcanTransport as SlcanTransportDirect
 from litegrip.can.transport import CanFrame, CanMode
 from litegrip.exceptions import CommError, ConnectError
 
-#: 默认每条握手命令的回包：固件收到就回一个回车（OK）。
+#: 默认每条握手命令的回包：固件收到就回一个回车（OK），V 回版本串。
 DEFAULT_REPLIES = {
+    b"V\r": b"V0100\r",
     b"C\r": b"\r",
     b"S8\r": b"\r",
     b"O\r": b"\r",
@@ -46,22 +48,40 @@ class FakeSerial:
         self.kwargs = kwargs
         self.rx = bytearray()
         self.writes = []
+        self.write_attempts = []
         self.reset_input_calls = 0
         self.flush_calls = 0
         self.closed = False
         self.close_calls = 0
         self.write_error = None
+        self.write_errors = []
         self.write_returns = None
         self.chunk_size = None
-        self.write_timeout = kwargs.get("write_timeout")
+        self.io_error = None
+        self._write_timeout = kwargs.get("write_timeout")
+        self.write_timeout_changes = []
         self.write_timeouts = []
+        self._line_buf = bytearray(owner.stale_firmware_line)
 
     # ── pyserial 接口 ──────────────────────────────────────────────────
     @property
+    def write_timeout(self):
+        return self._write_timeout
+
+    @write_timeout.setter
+    def write_timeout(self, value):
+        self.write_timeout_changes.append(value)
+        self._write_timeout = value
+
+    @property
     def in_waiting(self) -> int:
+        if self.io_error is not None:
+            raise self.io_error
         return len(self.rx)
 
     def read(self, size: int = 1) -> bytes:
+        if self.io_error is not None:
+            raise self.io_error
         if size <= 0:
             return b""
         if self.chunk_size is not None:
@@ -72,9 +92,14 @@ class FakeSerial:
         return out
 
     def write(self, data: bytes) -> int:
+        data = bytes(data)
+        self.write_attempts.append(data)
         if self.write_error is not None:
             raise self.write_error
-        data = bytes(data)
+        while self.write_errors:
+            exc = self.write_errors.pop(0)
+            if exc is not None:
+                raise exc
         self.writes.append(data)
         self.write_timeouts.append(self.write_timeout)
         # 模拟固件：收到命令就按 owner.replies 把回包塞进 RX。
@@ -85,10 +110,16 @@ class FakeSerial:
 
     def flush(self) -> None:
         self.flush_calls += 1
+        if self.owner.flush_delay:
+            time.sleep(self.owner.flush_delay)
 
     def reset_input_buffer(self) -> None:
         self.reset_input_calls += 1
+        if self.owner.reset_error is not None:
+            raise self.owner.reset_error
         self.rx.clear()
+        if self.owner.stale_after_reset:
+            self.rx.extend(self.owner.stale_after_reset)
 
     def close(self) -> None:
         self.close_calls += 1
@@ -99,18 +130,21 @@ class FakeSerial:
         self.rx.extend(data)
 
     def _reply_to_commands(self, data: bytes) -> None:
-        # 支持一条 write 里拼多条命令（C\rS8\rO\r）或单条命令。
-        pos = 0
+        # 固件按行解析：写进来的字节先进入行缓冲，遇 \r 才处理一行。
+        self._line_buf.extend(data)
         while True:
-            end = data.find(b"\r", pos)
+            end = self._line_buf.find(b"\r")
             if end < 0:
                 return
-            cmd = data[pos:end + 1]
-            pos = end + 1
+            cmd = bytes(self._line_buf[:end + 1])
+            del self._line_buf[:end + 1]
             if cmd in self.owner.replies:
                 reply = self.owner.replies[cmd]
                 if reply:
                     self.rx.extend(reply)
+            elif self.owner.bel_on_unknown and cmd != b"\r":
+                # 非空但无法识别的行：固件回 BEL（空行静默）。
+                self.rx.extend(b"\a")
 
 
 class FakeSerialModule:
@@ -121,10 +155,17 @@ class FakeSerialModule:
         self.replies = dict(DEFAULT_REPLIES)
         self.exclusive_type_error = False
         self.create_error = None
+        self.reset_error = None
+        self.create_attempts = 0
+        self.stale_after_reset = b""
+        self.stale_firmware_line = b""
+        self.bel_on_unknown = False
+        self.flush_delay = 0.0
         owner = self
 
         class Serial(FakeSerial):
             def __init__(self, *args, **kwargs):
+                owner.create_attempts += 1
                 if owner.create_error is not None:
                     raise owner.create_error
                 if owner.exclusive_type_error and "exclusive" in kwargs:
@@ -196,11 +237,11 @@ def test_open_handshake_writes_commands_in_order_and_accepts_cr(fake_serial):
     assert ser.kwargs == {
         "baudrate": 115200,
         "timeout": 0,
-        "write_timeout": 0.5,
+        "write_timeout": 0.1,
         "exclusive": True,
     }
     assert ser.reset_input_calls == 1
-    assert ser.writes == [b"C\r", b"S8\r", b"O\r"]
+    assert ser.writes == [b"\r", b"V\r", b"C\r", b"S8\r", b"O\r"]
 
 
 def test_open_retries_without_exclusive_when_platform_rejects_it(fake_serial):
@@ -213,14 +254,14 @@ def test_open_retries_without_exclusive_when_platform_rejects_it(fake_serial):
     ser = fake_serial.instances[-1]
     assert "exclusive" not in ser.kwargs
     assert ser.kwargs["baudrate"] == 115200
-    assert ser.writes == [b"C\r", b"S8\r", b"O\r"]
+    assert ser.writes == [b"\r", b"V\r", b"C\r", b"S8\r", b"O\r"]
 
 
 def test_open_is_idempotent_when_already_open(fake_serial):
     t, ser = opened(fake_serial)
     t.open()
     assert len(fake_serial.instances) == 1
-    assert ser.writes == [b"C\r", b"S8\r", b"O\r"]
+    assert ser.writes == [b"\r", b"V\r", b"C\r", b"S8\r", b"O\r"]
 
 
 def test_open_bel_on_O_names_can0_occupancy_and_down_hint(fake_serial):
@@ -244,6 +285,7 @@ def test_open_bel_on_O_names_can0_occupancy_and_down_hint(fake_serial):
 
 def test_open_discards_stale_frames_before_each_handshake_reply(fake_serial):
     fake_serial.replies = {
+        b"V\r": b"V0100\r",
         b"C\r": b"t08A20102\r\r",
         b"S8\r": b"t08A20102\r\r",
         b"O\r": b"t08A20102\r\r",
@@ -254,7 +296,7 @@ def test_open_discards_stale_frames_before_each_handshake_reply(fake_serial):
 
     assert t.is_open is True
     ser = fake_serial.instances[-1]
-    assert ser.writes == [b"C\r", b"S8\r", b"O\r"]
+    assert ser.writes == [b"\r", b"V\r", b"C\r", b"S8\r", b"O\r"]
     assert len(ser.rx) == 0  # all stale frames + replies were consumed
 
 
@@ -300,8 +342,9 @@ def test_open_handshake_times_out_raises_connect_error(fake_serial, monkeypatch)
     message = str(ctx.value)
     assert "超时" in message
     assert "MI_03" in message     # wrong-port hint: arm port is MI_01
-    assert b"".join(fake_serial.instances[-1].writes) == b"C\rS8\r"
-    assert fake_serial.instances[-1].closed is True
+    ser = fake_serial.instances[-1]
+    assert b"".join(ser.writes) == b"\rV\rC\rS8\rC\r"
+    assert ser.closed is True
     assert t.is_open is False
 
 
@@ -393,12 +436,27 @@ def test_send_honors_timeout_and_restores_open_write_timeout(fake_serial):
     t, ser = opened(fake_serial)
     ser.writes.clear()
     ser.write_timeouts.clear()
+    ser.write_timeout_changes.clear()
 
     t.send(0x08, b"\x01\x02", timeout=0.05)
 
     assert ser.writes == [b"t00820102\r"]
     assert ser.write_timeouts == [0.05]
-    assert ser.write_timeout == 0.5
+    assert ser.write_timeout == 0.1
+    assert ser.write_timeout_changes == [0.05, 0.1]
+
+
+def test_default_send_does_not_reconfigure_write_timeout(fake_serial):
+    t, ser = opened(fake_serial)
+    ser.writes.clear()
+    ser.write_timeouts.clear()
+    ser.write_timeout_changes.clear()
+
+    t.send(0x08, b"\x01\x02")
+
+    assert ser.write_timeouts == [0.1]
+    assert ser.write_timeout_changes == []
+    assert ser.write_timeout == 0.1
 
 
 # ── recv / 解析 ───────────────────────────────────────────────────────────
@@ -655,3 +713,396 @@ def test_close_before_open_is_a_noop(fake_serial):
     t.close()
     assert fake_serial.instances == []
     assert t.is_open is False
+
+
+# ── 生命周期 / 握手鲁棒性 ────────────────────────────────────────────────
+
+def test_is_serial_channel_rejects_trailing_newline_and_resolve_strips_ws():
+    assert slcan_mod.is_serial_channel("COM5\n") is False
+    assert slcan_mod.is_serial_channel("/dev/ttyACM1\n") is False
+    assert slcan_mod.resolve_serial_port("slcan:COM5 ") == "COM5"
+    assert slcan_mod.resolve_serial_port("  /dev/ttyACM1  ") == "/dev/ttyACM1"
+
+
+def test_open_ignores_stale_bare_cr_and_bel_during_v_sync(fake_serial):
+    fake_serial.stale_after_reset = b"\r\a"
+
+    t, ser = opened(fake_serial)
+
+    assert t.is_open is True
+    assert ser.writes == [b"\r", b"V\r", b"C\r", b"S8\r", b"O\r"]
+    assert len(ser.rx) == 0
+
+
+def test_open_stale_device_ack_cannot_hide_bel_on_O(fake_serial):
+    """设备 FIFO 里遗留的 ACK 不能让 O 的 BEL 被错位吞掉。"""
+    fake_serial.stale_after_reset = b"\r"
+    fake_serial.replies[b"O\r"] = b"\a"
+
+    t = SlcanTransport("COM5")
+    with pytest.raises(ConnectError) as ctx:
+        t.open()
+
+    assert "can0" in str(ctx.value)
+    assert t.is_open is False
+    ser = fake_serial.instances[-1]
+    assert ser.writes == [b"\r", b"V\r", b"C\r", b"S8\r", b"O\r", b"C\r"]
+    assert ser.closed is True
+
+
+def test_open_clears_stale_partial_firmware_line_with_leading_cr(fake_serial):
+    fake_serial.stale_firmware_line = b"t008201"
+    fake_serial.bel_on_unknown = True
+
+    t, ser = opened(fake_serial)
+
+    assert t.is_open is True
+    assert ser.writes[0] == b"\r"
+    assert ser.writes == [b"\r", b"V\r", b"C\r", b"S8\r", b"O\r"]
+    assert len(ser.rx) == 0
+
+
+def test_open_v_timeout_raises_connect_error_and_releases(fake_serial, monkeypatch):
+    monkeypatch.setattr(slcan_mod, "_HANDSHAKE_TIMEOUT_S", 0.02)
+    fake_serial.replies.pop(b"V\r")
+
+    t = SlcanTransport("COM5")
+    with pytest.raises(ConnectError) as ctx:
+        t.open()
+
+    assert "V" in str(ctx.value)
+    assert "超时" in str(ctx.value)
+    ser = fake_serial.instances[-1]
+    assert ser.writes == [b"\r", b"V\r", b"C\r"]
+    assert ser.closed is True
+    assert t.is_open is False
+
+
+def test_open_v_bel_only_is_bounded_connect_error(fake_serial, monkeypatch):
+    monkeypatch.setattr(slcan_mod, "_HANDSHAKE_TIMEOUT_S", 0.02)
+    fake_serial.replies[b"V\r"] = b"\a"
+
+    started = time.monotonic()
+    t = SlcanTransport("COM5")
+    with pytest.raises(ConnectError):
+        t.open()
+
+    assert time.monotonic() - started < 1.0
+    assert fake_serial.instances[-1].closed is True
+    assert t.is_open is False
+
+
+def test_open_failure_after_o_best_effort_sends_c(fake_serial, monkeypatch):
+    monkeypatch.setattr(slcan_mod, "_HANDSHAKE_TIMEOUT_S", 0.02)
+    fake_serial.replies.pop(b"O\r")
+
+    t = SlcanTransport("COM5")
+    with pytest.raises(ConnectError):
+        t.open()
+
+    ser = fake_serial.instances[-1]
+    assert ser.writes == [b"\r", b"V\r", b"C\r", b"S8\r", b"O\r", b"C\r"]
+    assert ser.closed is True
+    assert t.is_open is False
+
+
+def test_open_keyboard_interrupt_during_handshake_closes_and_releases(
+        fake_serial, monkeypatch):
+    t = SlcanTransport("COM5")
+
+    def interrupted():
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(t, "_handshake", interrupted)
+
+    with pytest.raises(KeyboardInterrupt):
+        t.open()
+
+    ser = fake_serial.instances[-1]
+    assert ser.closed is True
+    assert b"C\r" in ser.writes
+    assert t._ser is None
+    assert t.is_open is False
+
+
+def test_open_keyboard_interrupt_during_reset_closes_handle(fake_serial):
+    fake_serial.reset_error = KeyboardInterrupt()
+
+    t = SlcanTransport("COM5")
+    with pytest.raises(KeyboardInterrupt):
+        t.open()
+
+    ser = fake_serial.instances[-1]
+    assert ser.closed is True
+    assert ser.writes == []
+    assert t._ser is None
+    assert t.is_open is False
+
+
+def test_open_reset_input_buffer_error_becomes_connect_error(fake_serial):
+    fake_serial.reset_error = SerialException("reset failed")
+
+    t = SlcanTransport("COM5")
+    with pytest.raises(ConnectError) as ctx:
+        t.open()
+
+    assert "COM5" in str(ctx.value)
+    ser = fake_serial.instances[-1]
+    assert ser.closed is True
+    assert ser.writes == []
+    assert t._ser is None
+
+
+def test_open_non_exclusive_type_error_is_not_retried_and_wrapped(fake_serial):
+    fake_serial.create_error = TypeError("boom")
+
+    with pytest.raises(ConnectError):
+        SlcanTransport("COM5").open()
+
+    assert fake_serial.create_attempts == 1
+
+
+def test_open_value_error_is_wrapped_as_connect_error(fake_serial):
+    fake_serial.create_error = ValueError("embedded null byte")
+
+    with pytest.raises(ConnectError):
+        SlcanTransport("COM5").open()
+
+    assert fake_serial.create_attempts == 1
+
+
+def test_close_does_not_flush_and_stays_bounded(fake_serial):
+    t, ser = opened(fake_serial)
+    ser.flush_delay = 1.0
+    ser.flush_calls = 0
+
+    started = time.monotonic()
+    t.close()
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 0.4
+    assert ser.flush_calls == 0
+    assert ser.writes[-1] == b"C\r"
+    assert ser.closed is True
+    assert t.is_open is False
+
+
+def test_close_ack_wait_is_bounded(fake_serial):
+    t, ser = opened(fake_serial)
+    fake_serial.replies.pop(b"C\r")
+
+    started = time.monotonic()
+    t.close()
+    elapsed = time.monotonic() - started
+
+    assert 0.05 <= elapsed < 0.5
+    assert ser.closed is True
+    assert t.is_open is False
+
+
+# ── send 校验 / 超时 / 部分写重同步 ──────────────────────────────────────
+
+@pytest.mark.parametrize("can_id", [True, False, 8.9, "8", None])
+def test_send_rejects_non_int_id(fake_serial, can_id):
+    t, ser = opened(fake_serial)
+    ser.write_attempts.clear()
+
+    with pytest.raises(ValueError):
+        t.send(can_id, b"\x01")
+
+    assert ser.write_attempts == []
+
+
+@pytest.mark.parametrize("data", [4, [1, 2], "ab", None])
+def test_send_rejects_non_bytes_like_data(fake_serial, data):
+    t, ser = opened(fake_serial)
+    ser.write_attempts.clear()
+
+    with pytest.raises(ValueError):
+        t.send(0x08, data)
+
+    assert ser.write_attempts == []
+
+
+def test_send_accepts_bytearray_and_memoryview(fake_serial):
+    t, ser = opened(fake_serial)
+    ser.writes.clear()
+
+    t.send(0x08, bytearray(b"\x01\x02"))
+    t.send(0x08, memoryview(b"\x03\x04"))
+
+    assert ser.writes == [b"t00820102\r", b"t00820304\r"]
+
+
+@pytest.mark.parametrize("timeout", [float("nan"), float("inf"), float("-inf")])
+def test_send_rejects_non_finite_timeout(fake_serial, timeout):
+    t, ser = opened(fake_serial)
+    ser.write_attempts.clear()
+
+    with pytest.raises(ValueError):
+        t.send(0x08, b"\x01", timeout=timeout)
+
+    assert ser.write_attempts == []
+
+
+@pytest.mark.parametrize("timeout", [0, 0.0, -1.0])
+def test_send_non_positive_timeout_becomes_tiny_positive_bound(
+        fake_serial, timeout):
+    t, ser = opened(fake_serial)
+    ser.write_timeouts.clear()
+
+    t.send(0x08, b"\x01", timeout=timeout)
+
+    assert ser.write_timeouts[-1] == slcan_mod._MIN_WRITE_TIMEOUT_S
+    assert ser.write_timeout == 0.1
+
+
+def test_send_timeout_resyncs_partial_line_with_lone_cr(fake_serial):
+    t, ser = opened(fake_serial)
+    ser.write_attempts.clear()
+    ser.writes.clear()
+    ser.write_errors = [SerialTimeoutException("Write timeout"), None]
+
+    with pytest.raises(TimeoutError) as ctx:
+        t.send(0x08, b"\x01\x02")
+
+    assert "部分" in str(ctx.value)
+    assert ser.write_attempts == [b"t00820102\r", b"\r"]
+    assert ser.writes == [b"\r"]
+    assert ser.write_timeout == 0.1
+
+
+def test_send_short_write_resyncs_and_reports_partial(fake_serial):
+    t, ser = opened(fake_serial)
+    ser.write_attempts.clear()
+    ser.writes.clear()
+    ser.write_returns = 3
+
+    with pytest.raises(CommError) as ctx:
+        t.send(0x08, b"\x01\x02")
+
+    assert "部分" in str(ctx.value)
+    assert ser.write_attempts == [b"t00820102\r", b"\r"]
+    assert ser.writes == [b"t00820102\r", b"\r"]
+
+
+# ── recv 读错误 / 无限等待 / 并发 ─────────────────────────────────────────
+
+def test_recv_surfaces_serial_read_io_error_as_commerror(fake_serial):
+    t, ser = opened(fake_serial)
+    ser.io_error = SerialException("device unplugged")
+
+    with pytest.raises(CommError) as ctx:
+        t.recv()
+
+    assert "读取失败" in str(ctx.value)
+    assert "unplugged" in str(ctx.value)
+
+    # 恢复后（例如下一次调用）可以继续读。
+    ser.io_error = None
+    ser.feed(b"t08A20102\r")
+    frame = t.recv()
+    assert frame is not None
+    assert frame.data == b"\x01\x02"
+
+
+def test_recv_none_timeout_waits_for_a_frame(fake_serial):
+    t, ser = opened(fake_serial)
+    result = []
+
+    def feed_later():
+        time.sleep(0.03)
+        ser.feed(b"t08A20102\r")
+
+    th = threading.Thread(target=feed_later)
+    th.start()
+    try:
+        result.append(t.recv(timeout_s=None))
+    finally:
+        th.join(1.0)
+
+    assert result[0] is not None
+    assert result[0].data == b"\x01\x02"
+
+
+def test_concurrent_recv_delivers_each_frame_once(fake_serial):
+    t, ser = opened(fake_serial)
+    ids = list(range(0x100, 0x114))
+    ser.feed(b"".join(f"t{i:03X}20102\r".encode() for i in ids))
+    got = []
+    got_lock = threading.Lock()
+
+    def reader():
+        while True:
+            frame = t.recv(timeout_s=0.0)
+            if frame is None:
+                return
+            with got_lock:
+                got.append(frame.can_id)
+
+    threads = [threading.Thread(target=reader) for _ in range(2)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(2.0)
+
+    assert sorted(got) == ids
+
+
+def test_concurrent_sends_serialize_and_restore_write_timeout(fake_serial):
+    t, ser = opened(fake_serial)
+    ser.writes.clear()
+    ser.write_timeouts.clear()
+    entered_first = threading.Event()
+    release_first = threading.Event()
+    orig_write = ser.write
+
+    def gated_write(data):
+        if not entered_first.is_set():
+            entered_first.set()
+            release_first.wait(1.0)
+        return orig_write(data)
+
+    ser.write = gated_write
+    errors = []
+
+    def send_a():
+        try:
+            t.send(0x08, b"\x01", timeout=0.05)
+        except Exception as exc:  # pragma: no cover - reported below
+            errors.append(exc)
+
+    def send_b():
+        try:
+            t.send(0x09, b"\x02", timeout=0.30)
+        except Exception as exc:  # pragma: no cover - reported below
+            errors.append(exc)
+
+    th1 = threading.Thread(target=send_a)
+    th2 = threading.Thread(target=send_b)
+    th1.start()
+    assert entered_first.wait(1.0)
+    th2.start()
+    time.sleep(0.05)
+    assert th2.is_alive(), "第二个 send 没有等待 TX 锁"
+    release_first.set()
+    th1.join(2.0)
+    th2.join(2.0)
+
+    assert errors == []
+    assert ser.writes == [b"t008101\r", b"t009102\r"]
+    assert ser.write_timeouts == [0.05, 0.30]
+    assert ser.write_timeout == 0.1
+
+
+def test_close_keyboard_interrupt_still_closes_handle_and_clears_state(
+        fake_serial):
+    t, ser = opened(fake_serial)
+    ser.write_error = KeyboardInterrupt()
+
+    with pytest.raises(KeyboardInterrupt):
+        t.close()
+
+    assert ser.closed is True
+    assert t.is_open is False
+    assert t._ser is None

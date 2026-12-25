@@ -45,6 +45,7 @@ from fake_can import DT, FakeMotor, tick_clock
 # ── 假 pyserial ──────────────────────────────────────────────────────────
 
 _DEFAULT_REPLIES = {
+    b"V\r": b"V0100\r",
     b"C\r": b"\r",
     b"S8\r": b"\r",
     b"O\r": b"\r",
@@ -61,6 +62,7 @@ class _FakeSerial:
         self.writes = []
         self.reply_for = {}
         self.closed = False
+        self.write_timeout = kwargs.get("write_timeout")
 
     @property
     def in_waiting(self) -> int:
@@ -309,7 +311,8 @@ def test_connect_chooses_slcan_for_serial(monkeypatch, fake_serial):
 
         ser = fake_serial.instances[-1]
         assert ser.args[0] == "/dev/ttyACM1"
-        assert ser.writes[:3] == [b"C\r", b"S8\r", b"O\r"]
+        assert ser.writes[:5] == [
+            b"\r", b"V\r", b"C\r", b"S8\r", b"O\r"]
     finally:
         can.disconnect()
     assert fake_serial.instances[-1].closed is True
@@ -333,8 +336,8 @@ def test_serial_canfd_none_is_accepted_as_classic_can(fake_serial):
         assert can.connect() is True
         assert isinstance(can._transport, SlcanTransport)
         assert can._transport.mode == CanMode.CAN
-        assert fake_serial.instances[-1].writes[:3] == [
-            b"C\r", b"S8\r", b"O\r"]
+        assert fake_serial.instances[-1].writes[:5] == [
+            b"\r", b"V\r", b"C\r", b"S8\r", b"O\r"]
     finally:
         can.disconnect()
 
@@ -381,6 +384,7 @@ def test_missing_pyserial_only_fails_when_serial_is_used(monkeypatch):
 
 def test_serial_handshake_bel_propagates_as_connect_error(monkeypatch):
     fake = _FakeSerialModule(replies={
+        b"V\r": b"V0100\r",
         b"C\r": b"\r",
         b"S8\r": b"\r",
         b"O\r": b"\a",
@@ -397,6 +401,7 @@ def test_serial_handshake_bel_propagates_as_connect_error(monkeypatch):
 
 def test_litegrip_serial_handshake_bel_propagates_as_connect_error(monkeypatch):
     fake = _FakeSerialModule(replies={
+        b"V\r": b"V0100\r",
         b"C\r": b"\r",
         b"S8\r": b"\r",
         b"O\r": b"\a",
@@ -583,3 +588,138 @@ def test_litegrip_over_serial_enable_open_grasp_end_to_end(fake_serial):
     finally:
         grip.disconnect()
     assert fake_serial.instances[-1].closed is True
+
+
+# ── 生命周期：失败清理 / 失能帧 / 空口 ────────────────────────────────────
+
+def test_litegrip_connect_bad_motor_type_releases_port_and_allows_retry(
+        fake_serial):
+    grip = LiteGrip("COM5", mst_id=0x18, motor_type="bad")
+    with pytest.raises(ConnectError):
+        grip.connect()
+
+    assert grip.is_connected is False
+    assert grip._can is None
+    first = fake_serial.instances[-1]
+    assert first.closed is True
+    assert first.writes[-1] == b"C\r"
+
+    # 失败的连接没有把串口/句柄占住：同一通道可以重新连。
+    retry = LiteGrip("COM5", mst_id=0x18)
+    try:
+        assert retry.connect() is True
+        assert len(fake_serial.instances) == 2
+    finally:
+        retry.disconnect()
+    assert fake_serial.instances[-1].closed is True
+
+
+def test_litegrip_connect_non_int_can_id_releases_port(fake_serial):
+    grip = LiteGrip("COM5", can_id="0x08", mst_id=None)
+    with pytest.raises(ConnectError):
+        grip.connect()
+
+    assert grip.is_connected is False
+    assert grip._can is None
+    ser = fake_serial.instances[-1]
+    assert ser.closed is True
+    assert ser.writes[-1] == b"C\r"
+
+
+def test_litegrip_connect_keyboard_interrupt_during_detect_releases_port(
+        fake_serial, monkeypatch):
+    from litegrip.can.controller import MotorController
+
+    def interrupted(self, can_id, timeout_s=0.5):
+        raise KeyboardInterrupt()
+
+    monkeypatch.setattr(MotorController, "_detect_mst_id", interrupted)
+
+    grip = LiteGrip("COM5", mst_id=None)
+    with pytest.raises(KeyboardInterrupt):
+        grip.connect()
+
+    assert grip.is_connected is False
+    assert grip._can is None
+    ser = fake_serial.instances[-1]
+    assert ser.closed is True
+    assert ser.writes[-1] == b"C\r"
+
+
+def test_litegripcan_connect_controller_failure_closes_transport(
+        fake_serial, monkeypatch):
+    class Boom:
+        def __init__(self, transport):
+            raise RuntimeError("controller init failed")
+
+    monkeypatch.setattr(can_bus, "MotorController", Boom)
+
+    can = LiteGripCAN("COM5")
+    with pytest.raises(RuntimeError):
+        can.connect()
+
+    assert can._connected is False
+    assert can._transport is None
+    ser = fake_serial.instances[-1]
+    assert ser.closed is True
+    assert ser.writes[-1] == b"C\r"
+
+
+def test_litegripcan_disconnect_closes_transport_even_not_connected(fake_serial):
+    can = LiteGripCAN("COM5")
+    can._transport = SlcanTransport("COM5")
+    can._transport.open()
+    can._connected = False
+    ser = fake_serial.instances[-1]
+
+    can.disconnect()
+
+    assert ser.closed is True
+    assert can._transport is None
+
+
+def test_disconnect_after_enable_only_sends_disable_before_c(fake_serial):
+    motor = FakeMotor(pos=0.0)
+    firmware = _SlcanFirmware(motor)
+    fake_serial.on_write = firmware.on_write
+    can = LiteGripCAN("COM5")
+    try:
+        assert can.connect() is True
+        assert can.register_gripper(can_id=0x08, mst_id=0x18) == 0x18
+        assert can.enable() is True
+        assert firmware.enabled is True
+        assert can.is_initialized is False
+        ser = fake_serial.instances[-1]
+        ser.writes.clear()
+
+        can.disconnect()
+
+        assert firmware.enabled is False
+        assert any(w.startswith(b"t0088FFFFFFFFFFFFFFFD")
+                   for w in ser.writes), ser.writes
+        assert ser.writes[-1] == b"C\r"
+    finally:
+        can.disconnect()
+
+
+def test_disconnect_after_clear_fault_sends_disable_before_c(fake_serial):
+    motor = FakeMotor(pos=0.0)
+    firmware = _SlcanFirmware(motor)
+    fake_serial.on_write = firmware.on_write
+    can = LiteGripCAN("COM5")
+    try:
+        assert can.connect() is True
+        assert can.register_gripper(can_id=0x08, mst_id=0x18) == 0x18
+        assert can.clear_fault() is True
+        assert firmware.enabled is True
+        ser = fake_serial.instances[-1]
+        ser.writes.clear()
+
+        can.disconnect()
+
+        assert firmware.enabled is False
+        assert any(w.startswith(b"t0088FFFFFFFFFFFFFFFD")
+                   for w in ser.writes), ser.writes
+        assert ser.writes[-1] == b"C\r"
+    finally:
+        can.disconnect()
