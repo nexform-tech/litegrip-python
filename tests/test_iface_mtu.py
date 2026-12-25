@@ -16,9 +16,12 @@
 from __future__ import annotations
 
 import errno
+import os
 import socket
 import struct
+import subprocess
 import sys
+import textwrap
 import unittest
 import unittest.mock
 
@@ -28,6 +31,8 @@ from litegrip.can import transport
 _SIOCGIFMTU = 0x8921
 
 
+@unittest.skipUnless(transport.fcntl is not None,
+                     "fcntl.ioctl 是 POSIX 的东西")
 class TestIfreqBufferSize(unittest.TestCase):
     """交给内核的缓冲区按整个 ifreq 给。"""
 
@@ -67,6 +72,46 @@ class TestIfreqBufferSize(unittest.TestCase):
 
         with unittest.mock.patch.object(transport.fcntl, "ioctl", failing_ioctl):
             self.assertIsNone(transport._iface_mtu(self._sock(), "can0"))
+
+
+class TestMissingFcntl(unittest.TestCase):
+    """Windows 没有 fcntl：``import litegrip`` 不能用它在导入期炸掉。"""
+
+    def test_import_litegrip_and_iface_mtu_succeed_without_fcntl(self):
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        src = os.path.join(root, "src")
+        script = textwrap.dedent("""
+            import sys
+
+            class _BlockFcntl:
+                def find_spec(self, fullname, path=None, target=None):
+                    if fullname == "fcntl":
+                        raise ImportError("fcntl blocked for this test")
+                    return None
+
+            sys.modules.pop("fcntl", None)
+            sys.meta_path.insert(0, _BlockFcntl())
+
+            import litegrip
+            from litegrip.can import transport
+
+            assert transport.fcntl is None, transport.fcntl
+
+            class _Sock:
+                def fileno(self):
+                    raise AssertionError("without fcntl the fd must not be touched")
+
+            assert transport._iface_mtu(_Sock(), "can0") is None
+            print("ok")
+        """)
+        env = dict(os.environ)
+        env["PYTHONPATH"] = src + os.pathsep + env.get("PYTHONPATH", "")
+        proc = subprocess.run(
+            [sys.executable, "-c", script], env=env,
+            capture_output=True, text=True, timeout=60)
+        self.assertEqual(proc.returncode, 0,
+                         f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
+        self.assertIn("ok", proc.stdout)
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "SIOCGIFMTU 是 Linux 的东西")

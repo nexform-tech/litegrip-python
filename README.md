@@ -416,7 +416,8 @@ Three rules decide whether the file is read:
   read that directory or guess file names, so do not rename a calibration and expect it to
   be picked up.
 - **The `channel` inside `LITEGRIP_CALIB` must match this instance.** If it does not, a
-  no-argument load skips the file and falls back to the factory one, so a `can1` unit never
+  no-argument load skips the file, logs a warning naming it, and continues to the factory
+  file (which a channel such as `can1` then rejects as well), so a `can1` unit never
   silently adopts `can0`'s calibration. The match is on the channel string, so
   `slcan:/dev/ttyACM1` and `/dev/ttyACM1` do not match each other. `path=` does not skip it; it
   only warns.

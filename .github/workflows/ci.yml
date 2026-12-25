@@ -20,6 +20,12 @@
 # a status check named exactly `test`, and a matrix names its checks
 # `test (3.10)` / `test (3.14)`, which would leave that requirement waiting for a
 # check that never reports, blocking every merge.
+#
+# A separate `windows` job guards the slcan/Windows promise: importing litegrip
+# must not depend on POSIX-only modules (``fcntl``), and the serial transport and
+# backend selection must pass on a Windows runner.  It is a focused smoke suite:
+# the full suite patches ``HOME`` for calibration tests, which the focused job
+# avoids.
 name: CI
 
 on:
@@ -105,3 +111,26 @@ jobs:
         run: |
           python3 -VV
           python3 -m pytest -q
+
+  windows:
+    name: windows
+    runs-on: windows-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python -m pip install --upgrade pytest "pyserial>=3.5"
+
+      - name: Import the SDK from src
+        run: python -c "import litegrip; print(litegrip.__version__)"
+        env:
+          PYTHONPATH: src
+
+      - name: Run serial and backend-selection smoke tests
+        run: python -m pytest tests/test_slcan_transport.py tests/test_backend_selection.py -q

@@ -6,7 +6,6 @@ detection.  Provides send/receive with optional timeout.
 
 from __future__ import annotations
 
-import fcntl
 import logging
 import select
 import socket
@@ -15,6 +14,14 @@ import time
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import Optional
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - exercised on Windows
+    # SocketCAN is Linux-only and fcntl does not exist on Windows.  Importing
+    # litegrip must still work there: the serial (slcan) backend needs none of
+    # this module's SocketCAN helpers.
+    fcntl = None
 
 log = logging.getLogger("litegrip.can.transport")
 
@@ -48,6 +55,8 @@ _IFREQ_SIZE = 40
 
 def _iface_mtu(sock: socket.socket, iface: str) -> Optional[int]:
     """Read interface MTU (16=classic CAN, 72=CAN FD). Returns None on failure."""
+    if fcntl is None:
+        return None
     try:
         ifr = struct.pack("16sH", iface.encode("utf-8")[:15], 0)
         # Hand over a whole struct ifreq: the kernel writes all of it back, and

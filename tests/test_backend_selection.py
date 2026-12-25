@@ -25,7 +25,7 @@ import pytest
 
 import _sdkpath  # noqa: F401
 import litegrip.protocols.can_bus as can_bus
-from litegrip import LiteGrip
+from litegrip import LiteGrip, MotionConfig
 from litegrip.can import (
     CanMode,
     CanTransport,
@@ -33,10 +33,13 @@ from litegrip.can import (
     is_serial_channel,
     resolve_serial_port,
 )
+from litegrip.can.protocol import float_to_uint, uint_to_float
 from litegrip.can.slcan import is_serial_channel as is_serial_channel_direct
 from litegrip.can.slcan import resolve_serial_port as resolve_serial_port_direct
 from litegrip.exceptions import ConnectError
 from litegrip.protocols.can_bus import LiteGripCAN, _make_transport
+
+from fake_can import DT, FakeMotor, tick_clock
 
 
 # ── 假 pyserial ──────────────────────────────────────────────────────────
@@ -85,12 +88,22 @@ class _FakeSerial:
         self.closed = True
 
 
+class _FakeSerialException(OSError):
+    """pyserial ``SerialException`` 的替身（IOError/OSError 子类）。"""
+
+
+class _FakeSerialTimeoutException(_FakeSerialException):
+    """pyserial ``SerialTimeoutException`` 的替身。"""
+
+
 class _FakeSerialModule:
     """可配置的假 ``serial`` 模块，记录构造出来的全部串口实例。"""
 
     def __init__(self, replies=None):
         self.replies = dict(replies if replies is not None else _DEFAULT_REPLIES)
         self.instances = []
+        #: 可选回调 ``on_write(serial_instance, data)``，模拟固件回包/电机。
+        self.on_write = None
         owner = self
 
         class Serial(_FakeSerial):
@@ -99,10 +112,16 @@ class _FakeSerialModule:
                 self.reply_for = owner.replies
                 owner.instances.append(self)
 
+            def write(self, data: bytes) -> int:
+                written = super().write(data)
+                if owner.on_write is not None:
+                    owner.on_write(self, bytes(data))
+                return written
+
         module = types.ModuleType("serial")
         module.Serial = Serial
-        module.SerialException = OSError
-        module.SerialTimeoutException = OSError
+        module.SerialException = _FakeSerialException
+        module.SerialTimeoutException = _FakeSerialTimeoutException
         self.module = module
 
 
@@ -428,3 +447,139 @@ def test_pyproject_declares_serial_optional_dependency():
     else:
         assert re.search(r'^serial\s*=\s*\[\s*"pyserial>=3\.5"\s*\]',
                          text, re.MULTILINE)
+
+
+# ── 端到端：串口 + 假电机 ─────────────────────────────────────────────────
+
+class _SlcanFirmware:
+    """最小 slcan 固件 + DM 电机模型：按收到的 CAN 帧回状态帧。
+
+    握手命令（``C``/``S8``/``O``）由 ``_FakeSerial.reply_for`` 回 ``\r``；
+    这里的 ``on_write`` 只处理 ``t...`` 数据帧：
+    - 0x7FF 参数读（0x33）回参数应答（CTRL_MODE = 1，即 MIT）；
+    - 0x7FF 状态刷新（0xCC）回一帧状态；
+    - 0x08 命令帧（0xFC 使能 / 0xFD 失能 / 0xFB / 0xFE）回状态帧；
+    - 0x08 MIT 帧解码后用 :class:`FakeMotor` 推进，再回状态帧。
+    """
+
+    def __init__(self, motor):
+        self.motor = motor
+        self.can_id = 0x08
+        self.mst_id = 0x18
+        self.enabled = False
+        self.mit_frames = 0
+
+    def on_write(self, ser, data):
+        if not (data.startswith(b"t") and data.endswith(b"\r")):
+            return
+        body = data[1:-1]
+        if len(body) < 4:
+            return
+        try:
+            can_id = int(body[:3], 16)
+            dlc = int(body[3:4], 16)
+            payload = bytes.fromhex(body[4:].decode("ascii"))
+        except ValueError:
+            return
+        if len(payload) != dlc:
+            return
+
+        if can_id == 0x7FF:
+            if dlc >= 4 and payload[2] == 0x33:
+                rid = payload[3]
+                value = 1 if rid == 10 else 0   # CTRL_MODE -> MIT
+                self._reply(ser, self.mst_id,
+                            bytes([self.can_id, 0, 0x33, rid, value, 0, 0, 0]))
+            elif dlc >= 3 and payload[2] == 0xCC:
+                self._reply_status(ser)
+            return
+
+        if can_id != self.can_id:
+            return
+        if dlc == 8 and payload[:7] == b"\xff" * 7:
+            cmd = payload[7]
+            if cmd == 0xFC:
+                self.enabled = True
+            elif cmd == 0xFD:
+                self.enabled = False
+            self._reply_status(ser)
+            return
+        if dlc != 8:
+            return
+
+        q = uint_to_float((payload[0] << 8) | payload[1], -12.5, 12.5, 16)
+        dq = uint_to_float((payload[2] << 4) | (payload[3] >> 4),
+                           -30.0, 30.0, 12)
+        kp = uint_to_float(((payload[3] & 0x0F) << 8) | payload[4],
+                           0.0, 500.0, 12)
+        tau = uint_to_float(((payload[6] & 0x0F) << 8) | payload[7],
+                            -10.0, 10.0, 12)
+        self.mit_frames += 1
+        self.motor.step(q, kp, dq, tau, DT)
+        self._reply_status(ser)
+
+    def _reply_status(self, ser):
+        m = self.motor
+        err = 1 if self.enabled else 0
+        q_u = float_to_uint(m.pos, -12.5, 12.5, 16)
+        dq_u = float_to_uint(m.vel, -30.0, 30.0, 12)
+        tau_u = float_to_uint(m.tau, -10.0, 10.0, 12)
+        data = bytes([
+            (err << 4) | (self.can_id & 0x0F),
+            (q_u >> 8) & 0xFF, q_u & 0xFF,
+            (dq_u >> 4) & 0xFF,
+            ((dq_u & 0x0F) << 4) | ((tau_u >> 8) & 0x0F),
+            tau_u & 0xFF,
+            30, 35,
+        ])
+        self._reply(ser, self.mst_id, data)
+
+    def _reply(self, ser, can_id, data):
+        ser.rx.extend(
+            f"t{can_id:03X}{len(data):X}{data.hex().upper()}\r".encode("ascii"))
+
+
+def test_litegrip_over_serial_enable_open_grasp_end_to_end(fake_serial):
+    """主用户故事：``LiteGrip`` 走 slcan 串口，从使能到张开、夹取、读状态。"""
+    grip = LiteGrip("slcan:COM5", can_id=0x08, mst_id=0x18,
+                    canfd_mode=False)
+    grip.motion_config = MotionConfig(sleep_fn=lambda _: None,
+                                      monotonic_fn=tick_clock(DT))
+    try:
+        assert grip.connect() is True
+        assert grip.load_calibration() is True
+        cfg = grip.config
+        travel = cfg.pos_closed_rad - cfg.pos_open_rad   # 正装：闭合侧数值大
+
+        start = cfg.pos_open_rad + 0.25 * travel
+        object_rad = cfg.pos_open_rad + 0.75 * travel  # 闭合方向上的工件
+        motor = FakeMotor(pos=start, block_rad=object_rad,
+                          limit_lo=cfg.pos_open_rad,
+                          limit_hi=cfg.pos_closed_rad)
+        firmware = _SlcanFirmware(motor)
+        fake_serial.on_write = firmware.on_write
+
+        enabled = grip.enable(retries=1)
+        assert enabled.ok is True, enabled
+
+        opened = grip.open()
+        assert opened.ok is True, opened
+        assert opened.reached is True, opened
+        assert motor.pos == pytest.approx(opened.target_rad, abs=1e-2)
+
+        grasped = grip.grasp(force_n=5.0, hold_s=0.02)
+        assert grasped.stalled is True, grasped
+        assert grasped.ok is True, grasped
+        assert motor.pos == pytest.approx(object_rad, abs=1e-3)
+        assert firmware.mit_frames > 0
+
+        # 状态帧经 slcan 回传、解包进 MotorState 和 GripperState。
+        assert grip.refresh_status() is True
+        state = grip.get_state(wait=True)
+        assert state.error_code == 1
+        assert state.position_rad == pytest.approx(
+            motor.reported_pos(), abs=1e-3)
+        assert state.fresh is True
+    finally:
+        grip.disconnect()
+    assert fake_serial.instances[-1].closed is True

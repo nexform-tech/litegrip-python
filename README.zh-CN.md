@@ -361,7 +361,11 @@ gripper.load_calibration()   # 先读 LITEGRIP_CALIB，读不到才回落到出�
 加载时有三条规则：
 
 - **`path=` 能读任意路径的 JSON。** 它不是只认 `<channel>_calibration.json`；那个名字只是 `save_calibration()` 的默认落点。不带参数的加载不读这个目录，也不猜文件名，所以不要把标定文件改名后指望它被自动接上。
-- **`LITEGRIP_CALIB` 里的 `channel` 必须与本实例一致。** 不一致时，不带参数的加载会跳过它并回落到出厂文件；`can1` 上的机器因此不会静默套用 `can0` 的标定。比对的是通道字符串，所以 `slcan:/dev/ttyACM1` 与 `/dev/ttyACM1` 互不匹配。`path=` 不做这个跳过，只在通道不一致时告警。
+- **`LITEGRIP_CALIB` 里的 `channel` 必须与本实例一致。** 不一致时，不带参数的加载会
+  跳过它、记一条点名该文件和通道的告警，再继续尝试出厂文件（`can1` 等通道随后也会
+  拒绝出厂文件）；`can1` 上的机器因此不会静默套用 `can0` 的标定。比对的是通道字符串，
+  所以 `slcan:/dev/ttyACM1` 与 `/dev/ttyACM1` 互不匹配。`path=` 不做这个跳过，只在
+  通道不一致时告警。
 - **`path=` 读不到时会回落到出厂标定，而且仍可能返回 `True`。** 不要只看返回值：日志里的 `Calibration loaded from <路径>` 写明实际读了哪份，或者核对下面的数值。
 
 加载后核对一遍，再让夹爪运动：

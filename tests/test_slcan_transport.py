@@ -297,7 +297,9 @@ def test_open_handshake_times_out_raises_connect_error(fake_serial, monkeypatch)
     with pytest.raises(ConnectError) as ctx:
         t.open()
 
-    assert "超时" in str(ctx.value)
+    message = str(ctx.value)
+    assert "超时" in message
+    assert "MI_03" in message     # wrong-port hint: arm port is MI_01
     assert b"".join(fake_serial.instances[-1].writes) == b"C\rS8\r"
     assert fake_serial.instances[-1].closed is True
     assert t.is_open is False

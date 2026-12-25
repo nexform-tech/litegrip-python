@@ -205,7 +205,9 @@ class SlcanTransport:
             if reply is None:
                 raise ConnectError(
                     f"slcan 握手超时：{self._channel} 对 {cmd!r} 在 "
-                    f"{timeout_s:.1f} s 内没有回包"
+                    f"{timeout_s:.1f} s 内没有回包。确认选的是夹爪串口"
+                    "（USB interface 3 / MI_03），不是机械臂串口"
+                    "（interface 1 / MI_01）。"
                 )
             if reply == b"\a":
                 if cmd == b"O\r":

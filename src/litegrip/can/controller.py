@@ -20,6 +20,7 @@ from typing import Dict, Optional
 
 from ..exceptions import CANTimeoutError
 from .transport import CanFrame, CanTransport
+from .slcan import SlcanTransport
 from .protocol import (
     BROADCAST_ID,
     ControlMode,
@@ -63,7 +64,7 @@ class MotorController:
         controller.control_mit(motor, q=0.5, kp=100, kd=2)
     """
 
-    def __init__(self, transport: CanTransport):
+    def __init__(self, transport: CanTransport | SlcanTransport):
         self._transport = transport
         self._motors: Dict[int, MotorState] = {}   # keyed by mst_id
 

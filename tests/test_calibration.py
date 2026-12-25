@@ -514,6 +514,7 @@ class TestPerChannelPaths(unittest.TestCase):
                 self.assertFalse(
                     [m for m in warnings if "不一致" in m],
                     (channel, warnings))
+                self.assertEqual(g.config.can_channel, channel)
 
     def test_serial_channel_still_prefers_a_matching_env_calibration(self):
         """出厂标定是串口的隐式来源；LITEGRIP_CALIB 指了匹配文件时仍优先。"""
@@ -527,6 +528,28 @@ class TestPerChannelPaths(unittest.TestCase):
                 self.assertTrue(g.load_calibration())
                 self.assertAlmostEqual(g.config.pos_closed_rad, 0.114)
                 self.assertAlmostEqual(g.config.rad_to_mm, 74.8)
+
+    def test_mismatched_env_calibration_warns_before_serial_factory_fallback(self):
+        """LITEGRIP_CALIB 指了别的通道：告警点名它，再回落到出厂标定。
+
+        出厂文件在串口通道上是隐式来源；若被跳过的是用户显式指定的标定
+        （反装 / 另一行程），只记 INFO 再悄悄套用出厂值会把它藏起来。
+        """
+        local = self._seed("can0_only.json", {
+            "channel": "can0", "calibrated": True,
+            "zero_position_rad": 0.114, "max_position_rad": -1.491,
+            "rad_to_mm": 74.8})
+        with _patched_calib_env(self.dir):
+            with mock.patch.dict(os.environ, {"LITEGRIP_CALIB": local}):
+                g = LiteGrip("/dev/ttyACM1")
+                warnings = _capture_warnings(lambda: g.load_calibration())
+                self.assertTrue(g.config.calibrated)
+                self._assert_factory_geometry(g)
+                named = [m for m in warnings if local in m]
+                self.assertTrue(named, warnings)
+                self.assertIn("LITEGRIP_CALIB", named[0])
+                self.assertIn("can0", named[0])
+                self.assertIn("/dev/ttyACM1", named[0])
 
     def test_an_unrecognized_name_is_never_a_candidate(self):
         """#45 台架上那份 ``can0_08_calibration.json`` 连候选都不是。
@@ -860,6 +883,54 @@ class TestMasterIdIsNotPinned(unittest.TestCase):
         second = LiteGrip("can1")
         self.assertTrue(second.load_calibration(self.path))
         self.assertIsNone(second.mst_id)
+
+
+class TestGuidedCalibrationConsole(unittest.TestCase):
+    """引导式标定的「按 Enter 确认」不能在 Windows 控制台把标定炸掉。"""
+
+    def test_windows_select_failure_is_treated_as_no_key(self):
+        """Windows select 只认 socket；对 stdin 抛 OSError 时不能冒到上层。"""
+
+        class _Tty(io.StringIO):
+            def isatty(self):
+                return True
+
+        def win_select(*args, **kwargs):
+            raise OSError(10038, "An operation was attempted on something "
+                                 "that is not a socket")
+
+        with mock.patch.object(gripper_mod.sys, "stdin", _Tty()), \
+                mock.patch.object(gripper_mod._select_mod, "select",
+                                  win_select):
+            g, _fake = make_gripper(stops=True, start_rad=POS_OPEN_RAD)
+            with contextlib.redirect_stdout(io.StringIO()):
+                data = g.calibrate_guided(
+                    kp=20.0, step_rad=0.05, stall_cycles=3,
+                    max_iter=40, tau_limit=2.0)
+        self.assertTrue(data.travel_range > 0.0)
+        self.assertTrue(g.config.calibrated)
+
+    def test_posix_ready_stdin_confirms_on_enter(self):
+        class _Tty(io.StringIO):
+            def isatty(self):
+                return True
+
+        tty = _Tty("\n")
+        with mock.patch.object(gripper_mod.sys, "stdin", tty), \
+                mock.patch.object(gripper_mod._select_mod, "select",
+                                  lambda r, w, x, t: ([tty], [], [])):
+            self.assertTrue(gripper_mod._stdin_enter_pressed())
+
+    def test_idle_stdin_means_no_key(self):
+        class _Tty(io.StringIO):
+            def isatty(self):
+                return True
+
+        tty = _Tty()
+        with mock.patch.object(gripper_mod.sys, "stdin", tty), \
+                mock.patch.object(gripper_mod._select_mod, "select",
+                                  lambda r, w, x, t: ([], [], [])):
+            self.assertFalse(gripper_mod._stdin_enter_pressed())
 
 
 class TestLibraryDoesNotSilenceItsOwnLogs(unittest.TestCase):

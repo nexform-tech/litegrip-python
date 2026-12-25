@@ -291,6 +291,36 @@ def _warn_ignored_local_calibrations(channel: str) -> None:
 log = logging.getLogger("litegrip")
 
 
+def _stdin_enter_pressed() -> bool:
+    """Non-blocking "did the user press Enter on stdin?" check.
+
+    POSIX uses ``select()`` on ``sys.stdin``.  Windows ``select`` accepts
+    sockets only (``OSError``/WinError 10038), so there it polls the console
+    with ``msvcrt.kbhit()``.  A console that cannot be polled is treated as
+    "no key", never as an error: guided calibration can still stop on stall
+    or torque.
+    """
+    if sys.platform == "win32":
+        try:
+            import msvcrt
+        except ImportError:
+            return False
+        try:
+            if not msvcrt.kbhit():
+                return False
+            return msvcrt.getwch() in ("\r", "\n")
+        except (OSError, ValueError):
+            return False
+    try:
+        r, _, _ = _select_mod.select([sys.stdin], [], [], 0)
+    except (OSError, ValueError):
+        return False
+    if r:
+        sys.stdin.readline()
+        return True
+    return False
+
+
 class LiteGrip:
     """LiteGrip adaptive two-finger gripper.
 
@@ -1001,10 +1031,7 @@ class LiteGrip:
                 # Non-blocking keyboard check
                 hit_enter = False
                 if sys.stdin.isatty():
-                    r, _, _ = _select_mod.select([sys.stdin], [], [], 0)
-                    if r:
-                        sys.stdin.readline()
-                        hit_enter = True
+                    hit_enter = _stdin_enter_pressed()
 
                 print(f"    [{i}] pos={new_pos:.4f} rad  d={delta:.5f}  "
                       f"tau={tau:+.3f}  stall={stall}", end="")
@@ -1238,8 +1265,21 @@ class LiteGrip:
                 if (file_channel and self._channel
                         and file_channel != self._channel
                         and not factory_for_serial):
-                    log.info("跳过 %s：它声明的 channel=%s 不是本实例的 %s",
-                             src, file_channel, self._channel)
+                    if src == _FACTORY_CALIB:
+                        log.info("跳过 %s：它声明的 channel=%s 不是本实例的 %s",
+                                 src, file_channel, self._channel)
+                    else:
+                        # Explicitly named LITEGRIP_CALIB for another channel:
+                        # do not let the factory fallback (or the failure on
+                        # can1) hide that a user-supplied calibration pointing
+                        # at this gripper was skipped.
+                        log.warning(
+                            "跳过 LITEGRIP_CALIB=%s：它声明的 channel=%s 不是"
+                            "本实例的 channel=%s；不会套用这份标定"
+                            "（继续尝试出厂标定，can1 等没有隐式来源的通道"
+                            "则会加载失败）。若这是这台夹爪的标定，请把文件"
+                            "里的 channel 改成 %s，或用 path= 显式加载。",
+                            src, file_channel, self._channel, self._channel)
                     continue
             data = candidate
             loaded_from = src
@@ -1265,6 +1305,10 @@ class LiteGrip:
         self._config.rad_to_mm = float(data["rad_to_mm"])
 
         # Optional fields (present in newer calibration files)
+        factory_for_serial = (
+            loaded_from == _FACTORY_CALIB
+            and is_serial_channel(self._channel)
+        )
         for key, attr in [
             ("can_id", "can_id"),
             ("mst_id", "mst_id"),
@@ -1275,8 +1319,14 @@ class LiteGrip:
             ("grasp_torque_threshold", "grasp_torque_threshold"),
             ("work_stroke_mm", "work_stroke_mm"),
         ]:
-            if key in data:
-                setattr(self._config, attr, data[key])
+            if key not in data:
+                continue
+            if key == "channel" and factory_for_serial:
+                # The factory file names ``can0``; on a serial instance the
+                # channel identity is the serial port, not the file's default.
+                self._config.can_channel = self._channel
+                continue
+            setattr(self._config, attr, data[key])
 
         # Older calibration files predate the flag and always came from a real
         # calibration run, so absence means calibrated.
@@ -1288,10 +1338,6 @@ class LiteGrip:
         # The shipped factory file naming ``can0`` is expected on a serial
         # channel (same board, same shipped unit), so it is not a mismatch.
         file_channel = data.get("channel")
-        factory_for_serial = (
-            loaded_from == _FACTORY_CALIB
-            and is_serial_channel(self._channel)
-        )
         if (file_channel and self._channel
                 and file_channel != self._channel
                 and not factory_for_serial):
