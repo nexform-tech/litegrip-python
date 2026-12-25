@@ -12,6 +12,7 @@ kernel slcan driver is needed (works on Linux, Windows and macOS).
 from __future__ import annotations
 
 import logging
+import re
 import time
 from typing import Optional
 
@@ -49,7 +50,28 @@ def _import_serial():
     return serial
 
 
-def _strip_slcan_prefix(channel: str) -> str:
+#: Serial port channel forms: POSIX device paths, Windows ``COMx`` and the
+#: ``\\\\.\\COMx`` device path.  The ``slcan:`` prefix is handled separately.
+_SERIAL_PORT_RE = re.compile(
+    r"^(?:/dev/.+|COM\d+|\\\\\.\\COM\d+)$", re.IGNORECASE)
+
+
+def is_serial_channel(channel: str) -> bool:
+    """True when *channel* names a serial (slcan) port rather than SocketCAN.
+
+    ``slcan:`` prefixed strings, ``/dev/...`` device paths, ``COMx`` and the
+    Windows ``\\\\.\\COMx`` device path select :class:`SlcanTransport`; anything
+    else (``can0``, ``vcan0``) stays on SocketCAN.
+    """
+    if not isinstance(channel, str):
+        return False
+    if channel.startswith("slcan:"):
+        return True
+    return _SERIAL_PORT_RE.match(channel) is not None
+
+
+def resolve_serial_port(channel: str) -> str:
+    """Return the port name for *channel*, stripping a leading ``slcan:``."""
     if channel.startswith("slcan:"):
         return channel[len("slcan:"):]
     return channel
@@ -73,7 +95,7 @@ class SlcanTransport:
     """
 
     def __init__(self, channel: str, mode: CanMode = CanMode.CAN):
-        self._channel = _strip_slcan_prefix(channel)
+        self._channel = resolve_serial_port(channel)
         # Serial slcan is classic CAN only; mode is constant regardless of the
         # argument (CAN FD requests are rejected by the backend selector).
         self._mode = CanMode.CAN

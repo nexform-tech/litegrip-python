@@ -34,7 +34,7 @@ from datetime import datetime
 from typing import Callable, List, Optional
 
 from .can.motor import MotorType
-from .protocols.can_bus import LiteGripCAN
+from .protocols.can_bus import LiteGripCAN, _check_channel_mode
 from .actions import (
     EnableResult,
     GraspResult,
@@ -266,13 +266,16 @@ class LiteGrip:
     Parameters
     ----------
     channel:
-        CAN interface name (``"can0"``, ``"vcan0"``, etc.).
+        CAN interface name (``"can0"``, ``"vcan0"``, etc.) or serial port
+        (``"/dev/ttyACM1"``, ``"COM5"``, ``"slcan:/dev/ttyACM1"``).
     can_id:
         Motor CAN ID (default 0x08).
     mst_id:
         Motor master ID for status frames.  ``None`` = auto-detect.
     canfd_mode:
         ``True`` to prefer CAN FD.  ``None`` = auto-detect from interface MTU.
+        Serial (slcan) channels are classic CAN only: ``canfd_mode=True`` on
+        one is refused by :meth:`connect` with a ``ConnectError``.
     motor_type:
         Damiao motor model (default DM4310).
     config:
@@ -430,10 +433,12 @@ class LiteGrip:
         if self._connected:
             return True
 
+        _check_channel_mode(self._channel, self._canfd_mode)
+
         try:
             self._can = LiteGripCAN(
                 channel=self._channel,
-                canfd_mode=self._canfd_mode,  # None → auto-detect in transport
+                canfd_mode=self._canfd_mode,  # serial → classic CAN only
             )
             self._can.connect()
 
@@ -450,7 +455,7 @@ class LiteGrip:
             self._status_flags = GripperStatus.NONE
             log.info("LiteGrip connected: %s", self)
             return True
-        except ConnectError:
+        except (ConnectError, ImportError):
             raise
         except Exception as e:
             raise ConnectError(f"连接失败: {e}")

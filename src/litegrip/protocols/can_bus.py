@@ -12,6 +12,7 @@ import time
 from typing import Optional
 
 from ..can.transport import CanTransport, CanMode as TransportMode
+from ..can.slcan import SlcanTransport, is_serial_channel
 from ..can.controller import MotorController
 from ..can.motor import MotorState, MotorType
 from ..can.protocol import (
@@ -26,12 +27,30 @@ from ..exceptions import (CommandError, CommError, ConnectError, HardwareError,
 log = logging.getLogger("litegrip.can_bus")
 
 
+def _check_channel_mode(channel: str, canfd_mode: Optional[bool]) -> None:
+    """Refuse CAN FD on a serial (slcan) channel with a clear ConnectError."""
+    if canfd_mode and is_serial_channel(channel):
+        raise ConnectError(
+            f"slcan 仅支持经典 CAN（1 Mbps 标准帧）：通道 '{channel}' 是串口通道，"
+            "不支持 canfd_mode=True，请改用 canfd_mode=False。"
+        )
+
+
+def _make_transport(channel: str,
+                    mode: TransportMode) -> CanTransport | SlcanTransport:
+    """Build the transport for *channel*: serial (slcan) or SocketCAN."""
+    if is_serial_channel(channel):
+        _check_channel_mode(channel, mode == TransportMode.CANFD)
+        return SlcanTransport(channel)
+    return CanTransport(channel, mode)
+
+
 class LiteGripCAN:
     """LiteGrip CAN communication client.
 
-    Manages a single gripper motor (DM4310 by default) over SocketCAN.
-    Entirely self-contained — does NOT import damiao_socketcan or any
-    arm-specific library.
+    Manages a single gripper motor (DM4310 by default) over SocketCAN or a
+    serial (slcan) port.  Entirely self-contained — does NOT import
+    damiao_socketcan or any arm-specific library.
 
     Typical usage::
 
@@ -66,11 +85,13 @@ class LiteGripCAN:
         if self._connected:
             return True
 
+        _check_channel_mode(self._channel, self._canfd_mode)
+
         # None → let CanTransport auto-detect via interface MTU
         mode = TransportMode.CANFD if self._canfd_mode else TransportMode.CAN
 
         try:
-            self._transport = CanTransport(self._channel, mode)
+            self._transport = _make_transport(self._channel, mode)
             self._transport.open()
         except OSError as e:
             raise ConnectError(f"CAN 接口 '{self._channel}' 不可用: {e}")

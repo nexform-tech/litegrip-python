@@ -17,7 +17,7 @@ below is the real one, with its default.
 | Host | Linux with SocketCAN — this is the only supported platform |
 | Python | 3.10 or newer |
 | Dependencies | none: standard library only |
-| Optional | `litegrip-python[zenoh]` — the point-to-point teleoperation link |
+| Optional | `litegrip-python[serial]` — serial (slcan) transport for `/dev/ttyACM*` / `COM*` channels; `litegrip-python[zenoh]` — the point-to-point teleoperation link |
 
 ## 1. Install
 
@@ -37,6 +37,13 @@ Or skip the install and point `PYTHONPATH` at the source tree:
 
 ```bash
 PYTHONPATH=/path/to/litegrip-python/src python3 your_script.py
+```
+
+Serial (slcan) channels such as `/dev/ttyACM1` or `COM5` need the optional
+`serial` extra (`pyserial`):
+
+```bash
+pip install 'litegrip-python[serial]'
 ```
 
 ## 2. Bring up CAN

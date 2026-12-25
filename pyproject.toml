@@ -55,6 +55,10 @@ dependencies = []
 # the base install stays stdlib + SocketCAN; only `litegrip.zenoh_link` and the
 # default `teleop_start` transport need it.
 zenoh = ["eclipse-zenoh>=1.0"]
+# Serial (slcan) transport for `/dev/ttyACM*` / `COM*` channels — Windows and
+# Linux without gs_usb.  Lazily imported, so the base install stays dependency-
+# free and `can0` SocketCAN users never need it.
+serial = ["pyserial>=3.5"]
 
 [project.urls]
 Repository = "https://github.com/nexform-tech/litegrip-python"
