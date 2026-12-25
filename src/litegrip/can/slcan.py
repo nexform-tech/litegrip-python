@@ -241,12 +241,14 @@ class SlcanTransport:
     def _handshake(self) -> None:
         timeout_s = _HANDSHAKE_TIMEOUT_S
         # A previous crashed session may have left a partial line in the
-        # firmware's 64 B line buffer; a lone CR terminates/clears it.
+        # firmware's 64 B line buffer; send an invalidating byte + CR so a
+        # complete-but-unterminated stale `t...` frame cannot be executed by
+        # the firmware when the CR terminates it.
         try:
-            self._write_raw(b"\r")
+            self._write_raw(b"x\r")
         except (TimeoutError, CommError) as exc:
             raise ConnectError(
-                f"slcan 握手失败：向 {self._channel} 发送同步回车失败: {exc}"
+                f"slcan 握手失败：向 {self._channel} 发送同步失效行失败: {exc}"
             ) from exc
 
         # Synchronize on a distinctive reply before the positional C/S8/O
@@ -455,7 +457,12 @@ class SlcanTransport:
         return _MIN_WRITE_TIMEOUT_S if v <= 0.0 else v
 
     def _terminate_line(self, ser) -> None:
-        """Best-effort lone CR to close a partial firmware line after a write error."""
+        """Best-effort invalidating line to close a partial firmware line.
+
+        Writes ``x\\r`` rather than a bare CR: if a complete-but-unterminated
+        command/frame already sits in the firmware's line buffer, bare CR would
+        execute it on a path where the write is being reported as failed.
+        """
         try:
             try:
                 previous = ser.write_timeout
@@ -466,7 +473,7 @@ class SlcanTransport:
             except Exception:
                 pass
             try:
-                ser.write(b"\r")
+                ser.write(b"x\r")
             finally:
                 if previous is not None:
                     try:
@@ -502,7 +509,7 @@ class SlcanTransport:
             try:
                 written = ser.write(data)
             except Exception as exc:
-                if resync_on_error and data != b"\r":
+                if resync_on_error and data != b"x\r":
                     self._terminate_line(ser)
                 if self._is_write_timeout(exc):
                     log.warning(
@@ -518,14 +525,14 @@ class SlcanTransport:
                     "（帧可能已部分发出）"
                 ) from exc
             if written is not None and written != len(data):
-                if resync_on_error and data != b"\r":
+                if resync_on_error and data != b"x\r":
                     self._terminate_line(ser)
                 raise CommError(
                     f"slcan 发送不完整（{self._channel}）：只写入 "
                     f"{written}/{len(data)} 字节（帧可能已部分发出）"
                 )
         finally:
-            if changed_timeout:
+            if changed_timeout and previous_timeout is not None:
                 try:
                     ser.write_timeout = previous_timeout
                 except Exception:
@@ -728,14 +735,14 @@ class SlcanTransport:
                     frame = parsed
                     break
                 io_error = self._io_error
-                if io_error is not None:
+                if io_error is not None and frame is None:
                     self._io_error = None
 
+            if frame is not None:
+                return frame
             if io_error is not None:
                 raise CommError(
                     f"slcan 读取失败（{self._channel}）：{io_error}") from io_error
-            if frame is not None:
-                return frame
             if timeout_s is not None and timeout_s <= 0:
                 return None
             if deadline is None:

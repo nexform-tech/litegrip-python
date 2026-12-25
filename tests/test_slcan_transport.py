@@ -138,6 +138,8 @@ class FakeSerial:
                 return
             cmd = bytes(self._line_buf[:end + 1])
             del self._line_buf[:end + 1]
+            if self._is_valid_t_frame(cmd):
+                self.owner.executed_frames.append(cmd)
             if cmd in self.owner.replies:
                 reply = self.owner.replies[cmd]
                 if reply:
@@ -145,6 +147,20 @@ class FakeSerial:
             elif self.owner.bel_on_unknown and cmd != b"\r":
                 # 非空但无法识别的行：固件回 BEL（空行静默）。
                 self.rx.extend(b"\a")
+
+    @staticmethod
+    def _is_valid_t_frame(cmd: bytes) -> bool:
+        if not cmd.startswith(b"t") or not cmd.endswith(b"\r"):
+            return False
+        body = cmd[1:-1]
+        if len(body) < 5:
+            return False
+        if not all(c in b"0123456789abcdefABCDEF" for c in body[:4]):
+            return False
+        if not all(c in b"0123456789abcdefABCDEF" for c in body[4:]):
+            return False
+        dlc = int(body[3:4], 16)
+        return dlc <= 8 and len(body) == 5 + 2 * dlc
 
 
 class FakeSerialModule:
@@ -158,6 +174,7 @@ class FakeSerialModule:
         self.reset_error = None
         self.create_attempts = 0
         self.stale_after_reset = b""
+        self.executed_frames = []
         self.stale_firmware_line = b""
         self.bel_on_unknown = False
         self.flush_delay = 0.0
@@ -241,7 +258,7 @@ def test_open_handshake_writes_commands_in_order_and_accepts_cr(fake_serial):
         "exclusive": True,
     }
     assert ser.reset_input_calls == 1
-    assert ser.writes == [b"\r", b"V\r", b"C\r", b"S8\r", b"O\r"]
+    assert ser.writes == [b"x\r", b"V\r", b"C\r", b"S8\r", b"O\r"]
 
 
 def test_open_retries_without_exclusive_when_platform_rejects_it(fake_serial):
@@ -254,14 +271,14 @@ def test_open_retries_without_exclusive_when_platform_rejects_it(fake_serial):
     ser = fake_serial.instances[-1]
     assert "exclusive" not in ser.kwargs
     assert ser.kwargs["baudrate"] == 115200
-    assert ser.writes == [b"\r", b"V\r", b"C\r", b"S8\r", b"O\r"]
+    assert ser.writes == [b"x\r", b"V\r", b"C\r", b"S8\r", b"O\r"]
 
 
 def test_open_is_idempotent_when_already_open(fake_serial):
     t, ser = opened(fake_serial)
     t.open()
     assert len(fake_serial.instances) == 1
-    assert ser.writes == [b"\r", b"V\r", b"C\r", b"S8\r", b"O\r"]
+    assert ser.writes == [b"x\r", b"V\r", b"C\r", b"S8\r", b"O\r"]
 
 
 def test_open_bel_on_O_names_can0_occupancy_and_down_hint(fake_serial):
@@ -296,7 +313,7 @@ def test_open_discards_stale_frames_before_each_handshake_reply(fake_serial):
 
     assert t.is_open is True
     ser = fake_serial.instances[-1]
-    assert ser.writes == [b"\r", b"V\r", b"C\r", b"S8\r", b"O\r"]
+    assert ser.writes == [b"x\r", b"V\r", b"C\r", b"S8\r", b"O\r"]
     assert len(ser.rx) == 0  # all stale frames + replies were consumed
 
 
@@ -343,7 +360,7 @@ def test_open_handshake_times_out_raises_connect_error(fake_serial, monkeypatch)
     assert "超时" in message
     assert "MI_03" in message     # wrong-port hint: arm port is MI_01
     ser = fake_serial.instances[-1]
-    assert b"".join(ser.writes) == b"\rV\rC\rS8\rC\r"
+    assert b"".join(ser.writes) == b"x\rV\rC\rS8\rC\r"
     assert ser.closed is True
     assert t.is_open is False
 
@@ -730,7 +747,7 @@ def test_open_ignores_stale_bare_cr_and_bel_during_v_sync(fake_serial):
     t, ser = opened(fake_serial)
 
     assert t.is_open is True
-    assert ser.writes == [b"\r", b"V\r", b"C\r", b"S8\r", b"O\r"]
+    assert ser.writes == [b"x\r", b"V\r", b"C\r", b"S8\r", b"O\r"]
     assert len(ser.rx) == 0
 
 
@@ -746,20 +763,33 @@ def test_open_stale_device_ack_cannot_hide_bel_on_O(fake_serial):
     assert "can0" in str(ctx.value)
     assert t.is_open is False
     ser = fake_serial.instances[-1]
-    assert ser.writes == [b"\r", b"V\r", b"C\r", b"S8\r", b"O\r", b"C\r"]
+    assert ser.writes == [b"x\r", b"V\r", b"C\r", b"S8\r", b"O\r", b"C\r"]
     assert ser.closed is True
 
 
-def test_open_clears_stale_partial_firmware_line_with_leading_cr(fake_serial):
+def test_open_clears_stale_partial_firmware_line_with_invalidating_cr(fake_serial):
     fake_serial.stale_firmware_line = b"t008201"
     fake_serial.bel_on_unknown = True
 
     t, ser = opened(fake_serial)
 
     assert t.is_open is True
-    assert ser.writes[0] == b"\r"
-    assert ser.writes == [b"\r", b"V\r", b"C\r", b"S8\r", b"O\r"]
+    assert ser.writes[0] == b"x\r"
+    assert ser.writes == [b"x\r", b"V\r", b"C\r", b"S8\r", b"O\r"]
     assert len(ser.rx) == 0
+    assert fake_serial.executed_frames == []
+
+
+def test_open_does_not_execute_stale_complete_unterminated_frame(fake_serial):
+    """A complete frame missing only CR must not execute when open syncs."""
+    fake_serial.stale_firmware_line = b"t0088FFFFFFFFFFFFFFFD"
+    fake_serial.bel_on_unknown = True
+
+    t, ser = opened(fake_serial)
+
+    assert t.is_open is True
+    assert ser.writes[0] == b"x\r"
+    assert fake_serial.executed_frames == [], fake_serial.executed_frames
 
 
 def test_open_v_timeout_raises_connect_error_and_releases(fake_serial, monkeypatch):
@@ -773,7 +803,7 @@ def test_open_v_timeout_raises_connect_error_and_releases(fake_serial, monkeypat
     assert "V" in str(ctx.value)
     assert "超时" in str(ctx.value)
     ser = fake_serial.instances[-1]
-    assert ser.writes == [b"\r", b"V\r", b"C\r"]
+    assert ser.writes == [b"x\r", b"V\r", b"C\r"]
     assert ser.closed is True
     assert t.is_open is False
 
@@ -801,7 +831,7 @@ def test_open_failure_after_o_best_effort_sends_c(fake_serial, monkeypatch):
         t.open()
 
     ser = fake_serial.instances[-1]
-    assert ser.writes == [b"\r", b"V\r", b"C\r", b"S8\r", b"O\r", b"C\r"]
+    assert ser.writes == [b"x\r", b"V\r", b"C\r", b"S8\r", b"O\r", b"C\r"]
     assert ser.closed is True
     assert t.is_open is False
 
@@ -957,7 +987,7 @@ def test_send_non_positive_timeout_becomes_tiny_positive_bound(
     assert ser.write_timeout == 0.1
 
 
-def test_send_timeout_resyncs_partial_line_with_lone_cr(fake_serial):
+def test_send_timeout_resyncs_partial_line_with_invalidating_line(fake_serial):
     t, ser = opened(fake_serial)
     ser.write_attempts.clear()
     ser.writes.clear()
@@ -967,8 +997,8 @@ def test_send_timeout_resyncs_partial_line_with_lone_cr(fake_serial):
         t.send(0x08, b"\x01\x02")
 
     assert "部分" in str(ctx.value)
-    assert ser.write_attempts == [b"t00820102\r", b"\r"]
-    assert ser.writes == [b"\r"]
+    assert ser.write_attempts == [b"t00820102\r", b"x\r"]
+    assert ser.writes == [b"x\r"]
     assert ser.write_timeout == 0.1
 
 
@@ -982,8 +1012,8 @@ def test_send_short_write_resyncs_and_reports_partial(fake_serial):
         t.send(0x08, b"\x01\x02")
 
     assert "部分" in str(ctx.value)
-    assert ser.write_attempts == [b"t00820102\r", b"\r"]
-    assert ser.writes == [b"t00820102\r", b"\r"]
+    assert ser.write_attempts == [b"t00820102\r", b"x\r"]
+    assert ser.writes == [b"t00820102\r", b"x\r"]
 
 
 # ── recv 读错误 / 无限等待 / 并发 ─────────────────────────────────────────

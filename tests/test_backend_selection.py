@@ -312,7 +312,7 @@ def test_connect_chooses_slcan_for_serial(monkeypatch, fake_serial):
         ser = fake_serial.instances[-1]
         assert ser.args[0] == "/dev/ttyACM1"
         assert ser.writes[:5] == [
-            b"\r", b"V\r", b"C\r", b"S8\r", b"O\r"]
+            b"x\r", b"V\r", b"C\r", b"S8\r", b"O\r"]
     finally:
         can.disconnect()
     assert fake_serial.instances[-1].closed is True
@@ -337,7 +337,7 @@ def test_serial_canfd_none_is_accepted_as_classic_can(fake_serial):
         assert isinstance(can._transport, SlcanTransport)
         assert can._transport.mode == CanMode.CAN
         assert fake_serial.instances[-1].writes[:5] == [
-            b"\r", b"V\r", b"C\r", b"S8\r", b"O\r"]
+            b"x\r", b"V\r", b"C\r", b"S8\r", b"O\r"]
     finally:
         can.disconnect()
 
