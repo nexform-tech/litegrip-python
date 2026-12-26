@@ -1280,6 +1280,7 @@ class GripperActions:
             :class:`CalibrationData`。
         """
         cfg = self.config
+        gen = self._g._abort_gen
         data = self._g.calibrate(
             kp=cfg.calib_kp,
             kd=cfg.calib_kd,
@@ -1289,6 +1290,7 @@ class GripperActions:
             max_iter=cfg.calib_max_iter,
             tau_limit=cfg.calib_tau_limit,
         )
+        self._g._abort_check(gen)
         self._g.save_calibration()
         return data
 
@@ -1308,15 +1310,27 @@ class GripperActions:
         cfg = self.config
         tries_max = cfg.enable_retries if retries is None else retries
         st: Optional[GripperState] = None
+        gen = self._g._abort_gen
+
+        def aborted() -> bool:
+            return self._g._abort_gen != gen
 
         for i in range(1, tries_max + 1):
+            if aborted():
+                return EnableResult(ok=False, state=st, tries=i - 1)
             try:
-                self._g._enable_once()
+                self._g._enable_once(abort_check=aborted)
             except LiteGripError as e:
+                if aborted():
+                    return EnableResult(ok=False, state=st, tries=i)
                 log.warning("enable() 第 %d/%d 次抛错：%s: %s",
                             i, tries_max, type(e).__name__, e)
 
+            if aborted():
+                return EnableResult(ok=False, state=st, tries=i)
             st = self._g.get_state()
+            if aborted():
+                return EnableResult(ok=False, state=st, tries=i)
             if st.error_code == 1:
                 return EnableResult(ok=True, state=st, tries=i)
 
@@ -1333,6 +1347,8 @@ class GripperActions:
                             i, tries_max, st.error_code,
                             cfg.enable_retry_interval)
                 cfg.sleep_fn(cfg.enable_retry_interval)
+                if aborted():
+                    return EnableResult(ok=False, state=st, tries=i)
 
         return EnableResult(ok=False, state=st, tries=tries_max)
 

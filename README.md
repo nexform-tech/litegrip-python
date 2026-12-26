@@ -14,10 +14,10 @@ below is the real one, with its default.
 | | |
 | --- | --- |
 | Motor | Damiao DM4310, CAN ID `0x08`, MIT mode, classic CAN at 1 Mbit/s |
-| Host | Linux with SocketCAN — this is the only supported platform |
-| Python | 3.10 or newer |
-| Dependencies | none: standard library only |
-| Optional | `litegrip-python[zenoh]` — the point-to-point teleoperation link |
+| Host | Linux with SocketCAN (`can0`), or a USB CDC serial (slcan) port — Linux and Windows 10/11 (macOS is not in the validated scope) |
+| Python | 3.10 or newer; on Windows use 3.11+ for the 200 Hz control stream (3.10 quantizes short sleeps to the ~15.6 ms system tick) |
+| Dependencies | none for SocketCAN: standard library only; serial needs the `serial` extra (`pyserial`) |
+| Optional | `litegrip-python[serial]` — serial (slcan) transport for `/dev/ttyACM*` / `COM*` channels; `litegrip-python[zenoh]` — the point-to-point teleoperation link |
 
 ## 1. Install
 
@@ -30,7 +30,7 @@ Or install from a checkout:
 ```bash
 git clone https://github.com/nexform-tech/litegrip-python.git
 cd litegrip-python
-python3 -m pip install .
+python3 -m pip install ".[serial]"
 ```
 
 Or skip the install and point `PYTHONPATH` at the source tree:
@@ -39,10 +39,19 @@ Or skip the install and point `PYTHONPATH` at the source tree:
 PYTHONPATH=/path/to/litegrip-python/src python3 your_script.py
 ```
 
+(`PYTHONPATH` runs need `pip install "pyserial>=3.5"` for serial channels.)
+
+The base install has no runtime dependencies and covers Linux SocketCAN (`can0`). Serial (slcan)
+channels such as `/dev/ttyACM1` or `COM5` need the optional `serial` extra (`pyserial>=3.5`):
+
+```bash
+pip install "litegrip-python[serial]"
+```
+
 ## 2. Bring up CAN
 
-The gripper is a CAN device. Bring the interface up at 1 Mbit/s before any SDK call, and do it
-again after every reboot:
+On Linux with SocketCAN (`can0`) the gripper is reached through a CAN interface. Bring the
+interface up at 1 Mbit/s before any SDK call, and do it again after every reboot:
 
 ```bash
 sudo ip link set can0 type can bitrate 1000000
@@ -52,6 +61,66 @@ sudo ip link set can0 up
 Both commands need root. If `can0` does not exist at all, the CAN adapter is not loaded yet. In a
 product, run these two commands at boot from your init system, so the application never has to
 start the interface itself.
+
+### Serial (slcan) — Linux and Windows
+
+A serial channel (`/dev/ttyACM1`, `COM5`, `slcan:/dev/ttyACM1`) needs no bring-up step. Opening it
+first sends `x\r`: the `x` makes any complete-but-unterminated frame left by a crashed session fail
+the firmware's line validation (a bare CR would execute it), and clears the line. It then probes
+`V` for a valid `Vhhss` reply, sends `C` to abort any stale transfer and clear the firmware TX
+ring, then `S8` (1 Mbit/s) and `O`; closing sends `C` to release the bus. If the first `V` is lost
+(old TX ring full or a ~1.9 s parameter-save pause), the handshake recovers with `C` and one fresh
+`V`; `O` is retried for ~2.5 s while the firmware boots or saves parameters. A failed handshake
+also best-effort sends `C`. `x\r` is rejected with BEL and increments the firmware `srx` counter
+once per open — that is intentional resync, not an error. The port is standard USB CDC ACM and
+works driverless — `cdc_acm` on Linux, `usbser.sys` on Windows 10/11 — with no gs_usb, libusb,
+Zadig or kernel slcan module. The gripper CDC interface requires firmware **≥ 1.17.0**; older
+firmware has no interface 3 (`MI_03`) — on Linux keep using `can0`. On Linux your user needs access
+to the device node (the `dialout` group).
+
+**Use the gripper port, not the arm port.** The board exposes two CDC serial ports:
+
+| Port | USB interface | Windows hardware ID | Use |
+| --- | --- | --- | --- |
+| Arm | interface 1 | `...&MI_01` | arm tools — not the gripper |
+| Gripper | interface 3 | `...&MI_03` | `LiteGrip` serial channel |
+
+Linux `/dev/ttyACM*` numbers depend on enumeration order; identify the port by its USB interface
+number (`bInterfaceNumber` in the tty's sysfs device entry: `1` arm, `3` gripper), not by the
+`ttyACM` number. On Windows both show up as "USB Serial Device"; check the port's Hardware Ids in
+Device Manager and pick `MI_03`.
+
+**Classic CAN only, fixed at 1 Mbit/s.** Serial channels carry classic CAN standard frames
+(11-bit ID, DLC ≤ 8) at 1 Mbit/s. CAN FD is not supported on serial: `canfd_mode=True` raises
+`ConnectError` before any port is opened. Extended (29-bit) and remote frames are refused too.
+The Linux `can0` path is unchanged: the same SocketCAN transport, and the base install still needs
+no third-party package.
+
+**One bus entry at a time.** The gs_usb (`can0`) and serial ports are two entries onto the same CAN
+bus, and the firmware grants ownership to only one:
+
+- With `can0` up, the serial `O` is rejected (BEL); `open()` retries for ~2.5 s while the board
+  boots or saves parameters, then raises `ConnectError` naming the likely causes (can0 occupied,
+  firmware still starting, or 0x25 save in progress) — on Linux check `sudo ip link set can0 down`
+  and retry. NetworkManager or a boot script can bring `can0` up without you asking.
+- While a serial channel is open, `sudo ip link set can0 up` fails.
+- A process that stops without closing (no `C`) keeps the serial bus until the next serial open
+  (whose handshake sends `x\r`, then `C` to clear the ring) or a replug.
+- While the serial port owns the bus, the arm refuses parameter save (`0x25`) with
+  `ERR{0x25,0x06}` (single-bank flash erase pauses the CPU ~1.9 s). Close the gripper serial / send
+  `C` first, then save.
+
+**`python-can` over slcan.** If you use `python-can` on the same port, pass the fixed bitrate —
+the firmware accepts only `S8` (1 Mbit/s) and rejects every other speed with BEL:
+
+```python
+import can
+
+bus = can.Bus(interface="slcan", channel="COM5", bitrate=1000000)  # or "/dev/ttyACM1"
+```
+
+`python-can` does not check the `O` reply, so with `can0` already owning the bus the port can look
+open yet carry no frames. `litegrip-python` checks the reply and reports the conflict.
 
 ## 3. Quick start
 
@@ -67,6 +136,11 @@ with LiteGrip("can0") as gripper:            # connect() on entry, disconnect() 
     result = gripper.grasp(force_n=20.0, hold_s=3.0)
     print(result.ok, result.stalled, result.cycles)
 ```
+
+On a serial channel pass the gripper port as the channel — `LiteGrip("/dev/ttyACM1")` on Linux,
+`LiteGrip("COM5")` on Windows; `LiteGrip("slcan:/dev/ttyACM1")` names the same port with an
+explicit prefix. The rest of the flow is identical: a no-argument `load_calibration()` reads the
+shipped factory calibration on a serial channel too.
 
 Two things to know before going further:
 
@@ -89,8 +163,11 @@ LiteGrip(channel="can0", can_id=0x08, mst_id=None, canfd_mode=None,
          disable_on_disconnect=True, mount=None)
 ```
 
-- `channel` — CAN interface name. Every LiteGrip shares CAN ID `0x08`, so the channel is the only
-  identity key when two sit on one machine.
+- `channel` — CAN interface name (`"can0"`, `"vcan0"`), or a serial (slcan) port: a `slcan:` prefix
+  (`"slcan:/dev/ttyACM1"`), a `/dev/...` device path (`"/dev/ttyACM1"`), or a Windows COM port
+  (`"COM5"`, `"\\.\COM10"`). Any other name stays on SocketCAN. Serial channels are classic CAN
+  only — `canfd_mode=True` raises `ConnectError`. Every LiteGrip shares CAN ID `0x08`, so the
+  channel is the only identity key when two sit on one machine.
 - `mount` — **deprecated**, kept only for backward compatibility. Shipped grippers have one
   mounting, and the factory calibration already describes it; leave it unset and use a
   no-argument `load_calibration()`.
@@ -165,7 +242,7 @@ young. Ask both when the difference matters.
 | `enable(retries=None)` → `EnableResult` | Enables, then re-reads the status frame until it reports `err == 1`. `retries=None` uses `MotionConfig.enable_retries` (3). |
 | `disable()` → `bool` | Zero torque; the jaws are back-drivable by hand. |
 | `clear_fault()` → `bool` | Clears a latched motor fault. |
-| `stop()` → `None` | Sends one zero-torque frame. |
+| `stop()` → `bool` | Sends one zero-torque frame; `True` only when the frame was actually sent (reason kept in `last_send_error`). |
 
 ### Motion
 
@@ -266,7 +343,7 @@ DM4310's `3 Nm` rating. Its peak is `7 Nm` and the protocol ceiling is `10 Nm`.
 ### Calibration
 
 The factory calibration shipped inside the SDK is the standard value, and a no-argument load reads
-it and nothing else:
+it and nothing else on `can0` and on serial channels (`can1` has no implicit source — see below):
 
 ```python
 from litegrip import LiteGrip
@@ -278,15 +355,15 @@ with LiteGrip("can0") as gripper:
 
 | Call | What it reads or writes |
 | --- | --- |
-| `load_calibration()` → `bool` | The shipped factory calibration, plus `LITEGRIP_CALIB` when that is set (the env var wins). |
-| `load_calibration(path="/abs/file.json")` → `bool` | That file. Falls back to the factory file only if the path cannot deliver a usable calibration, and warns on a channel mismatch. |
-| `load_calibration(template="normal")` / `load_template(name)` → `bool` | **Deprecated**, kept only for backward compatibility; new code uses a no-argument `load_calibration()` or `path=`. |
+| `load_calibration()` → `bool` | The shipped factory calibration on `can0` and serial channels, unless `LITEGRIP_CALIB` is set to a non-blank path: that explicit file is loaded (a channel mismatch only warns) and is never silently replaced by the factory file. If the env file is unreadable or malformed, a warning names it and the call returns `False`. A blank env value is treated as unset. A `can1` unit with no env file has no implicit source and returns `False`. |
+| `load_calibration(path="/abs/file.json")` → `bool` | That explicit file (a channel mismatch only warns). If it is missing/unreadable, a warning is logged and the factory file is tried only when it is applicable to this channel (`can0` / serial, never e.g. `can1`); a malformed file raises `CommandError`. The load is atomic. |
+| `load_calibration(template="normal")` / `load_template(name)` → `bool` | **Deprecated**, kept only for backward compatibility; new code uses a no-argument `load_calibration()` or `path=`. Strict: an unreadable/malformed template raises `CommandError`. |
 | `list_templates()` → `List[str]` | **Deprecated**, kept for compatibility; still returns `['normal', 'reverse']`. |
-| `default_calib_path(channel="can0")` → `str` | Where a calibration is saved: `~/.litegrip/<channel>_calibration.json`, or `$LITEGRIP_CALIB` when set. |
+| `default_calib_path(channel="can0")` → `str` | Where a calibration is saved: `~/.litegrip/<channel>_calibration.json`, or `$LITEGRIP_CALIB` when non-blank. Channel names are canonicalized and made filename-safe: `/dev/ttyACM1`, `slcan:/dev/ttyACM1` → `_dev_ttyACM1`; `COM5`, `com5`, `\\.\COM5`, `slcan:COM5` → `COM5`; trailing dots removed; overlong keys capped with a hash. |
 | `save_calibration(path=None)` → `str` | Writes the current config to that path. |
 | `zero()` → `CalibrationData` | Probes both mechanical stops, derives the scale, saves the result. |
-| `calibrate_guided(kp=20.0, kd=2.0, step_rad=0.05, ...)` → `CalibrationData` | Two-step probe that stops at each limit and waits for you to confirm. |
-| `calibrate_manual(duration=30.0, settle_time=2.0, sample_interval=0.01)` → `CalibrationData` | Hand-teach: goes slack, you push the jaws through the full stroke, it samples the extremes. |
+| `calibrate_guided(kp=20.0, kd=2.0, step_rad=0.05, ...)` → `CalibrationData` | Two-step probe that stops at each limit and waits for you to confirm (updates memory; does not save). |
+| `calibrate_manual(duration=30.0, settle_time=2.0, sample_interval=0.01)` → `CalibrationData` | Hand-teach: goes slack, you push the jaws through the full stroke, it samples the extremes (updates memory; does not save). |
 | `write_zero()` → `WriteZeroResult` | Declares the *current* encoder angle as the motor's zero, in place. Writes the motor's flash and **cannot be undone**. |
 
 What follows from that:
@@ -303,15 +380,25 @@ What follows from that:
   range, and support the jaws if the gripper is mounted in a way they would fall. Set
   `GripperConfig.max_stroke_mm` (`85.0`, the shipped hardware) when your jaws are not 85 mm; it is
   the one per-unit measurement no calibration file carries, and it matters only when you re-probe.
-- The factory file declares `channel: can0`, so a `can1` unit has no implicit source and fails
-  loudly — `load_calibration()` returns `False` — rather than silently adopting `can0`'s
-  calibration. Name its own `zero()` back as shown in the next section.
+- **Serial channel names can drift.** `default_calib_path()` canonicalizes a serial channel into one
+  flat filename under `~/.litegrip`: `/dev/ttyACM1` and `slcan:/dev/ttyACM1` both become
+  `_dev_ttyACM1_calibration.json`, and `COM5`, `com5`, `\\.\COM5`, `slcan:COM5` all become
+  `COM5_calibration.json`. Linux `ttyACM` numbers and Windows `COM` numbers follow enumeration, so
+  they can change when the board is replugged and the default path changes with them. Pass `path=`
+  or set `LITEGRIP_CALIB` when a calibration must follow the physical gripper.
+- The factory file declares `channel: can0`. `can0` and serial channels (`/dev/ttyACM1`, `COM5`)
+  all reach the shipped unit on the same board, so a no-argument load applies the factory
+  calibration to them too. Any other channel — a `can1` unit, say — has no implicit source and
+  fails loudly: `load_calibration()` returns `False` rather than silently adopting `can0`'s
+  calibration. Name its own calibration with `path=` or `LITEGRIP_CALIB` as shown in the next
+  section.
 
 ### Using your own calibration file
 
-`zero()`, `calibrate_guided()`, and `calibrate_manual()` write their result to
-`~/.litegrip/<channel>_calibration.json`. A no-argument `load_calibration()` **does not read
-it**; the next run must name it explicitly.
+`zero()` writes its result to `~/.litegrip/<channel>_calibration.json`; `calibrate_guided()` and
+`calibrate_manual()` update the in-memory config only (call `save_calibration()` to persist). A
+no-argument `load_calibration()` **does not read that local file**; the next run must name it
+explicitly.
 
 The most direct way is to pass the save location back to `load_calibration()`:
 
@@ -334,21 +421,30 @@ export LITEGRIP_CALIB="$HOME/.litegrip/can0_calibration.json"
 ```
 
 ```python
-gripper.load_calibration()   # reads LITEGRIP_CALIB first, then the factory file
+gripper.load_calibration()   # reads LITEGRIP_CALIB (if non-blank), otherwise the factory file
 ```
 
-Three rules decide whether the file is read:
+Rules that decide whether the file is read:
 
 - **`path=` accepts any JSON path.** It is not limited to `<channel>_calibration.json`; that
   name is only the default destination of `save_calibration()`. A no-argument load does not
   read that directory or guess file names, so do not rename a calibration and expect it to
   be picked up.
-- **The `channel` inside `LITEGRIP_CALIB` must match this instance.** If it does not, a
-  no-argument load skips the file and falls back to the factory one, so a `can1` unit never
-  silently adopts `can0`'s calibration. `path=` does not skip it; it only warns.
-- **`path=` falls back to the factory calibration when it cannot read the file, and may still
-  return `True`.** Do not trust the return value alone: `Calibration loaded from <path>` in
-  the log names the file actually read, or check the values below.
+- **Channel identity is canonicalized.** The comparison ignores the `slcan:` prefix (case
+  insensitive), surrounding whitespace, Windows `\\.\COM` device prefix, COM case and trailing
+  dots, so `COM5` == `com5` == `\\.\COM5` == `slcan:COM5` and `/dev/ttyACM1` ==
+  `slcan:/dev/ttyACM1`. A mismatch is a warning only: both `path=` and `LITEGRIP_CALIB` are
+  explicit files and are still loaded.
+- **`LITEGRIP_CALIB` is an explicit file, not a fallback trigger.** If it is set to a non-blank
+  path and that file is missing, unreadable, invalid JSON or has a malformed schema, a warning
+  names it and `load_calibration()` returns `False` — it does **not** silently fall back to the
+  factory calibration. A blank or whitespace-only value is treated as unset.
+- **`path=` is atomic and never borrows `can0`'s factory for another channel.** A malformed file
+  (missing/non-numeric/non-finite geometry or bad optional field) raises `CommandError` and
+  leaves the existing config untouched. A missing/unreadable `path=` logs a warning and tries the
+  factory file only when it applies to this channel (`can0` or a serial channel); on `can1` it
+  returns `False`. Do not rely on `True` alone — `Calibration loaded from <path>` in the log
+  names the file actually read, or check the values below.
 
 Verify the loaded calibration before commanding motion:
 
@@ -628,8 +724,8 @@ python3 examples/trajectory.py --play pick --repeat 3
 | Exception | Raised when |
 | --- | --- |
 | `LiteGripError` | Base class. `str()` appends the motor's code as `[0xXXXX]` when there is one. |
-| `ConnectError` | The CAN interface is unavailable, or the motor never replies. |
-| `CommError` | A CAN read or write failed mid-session. |
+| `ConnectError` | The CAN interface or serial port is unavailable, a serial handshake is refused (BEL) or times out, or the motor never replies. |
+| `CommError` | A transport write failed mid-session, a serial read failed (e.g. device unplugged), or the motor link was not usable (not connected / registration failed / no frame of a control stream could be sent). |
 | `CANTimeoutError` | No reply within the timeout. |
 | `CommandError` | The command was rejected: bad argument, uncalibrated config, unknown template, or a NaN / ±inf value. |
 | `HardwareError` | The motor reported a fault code — for instance `enable()` never saw `err == 1`. |
@@ -660,7 +756,7 @@ carrying that reason, and a gripper that is not connected or not enabled raises
 | `force_approach_terms(kp, kd, speed_rad_s, frame_interval, budget_nm, lead_ceiling_rad)` | The speed, damping and lead a force-carrying approach may spend. |
 | `closing_travel_excursion_rad(config, q)` | How far past the closed-side limit a position is. |
 | `CALIB_TEMPLATES`, `UnitConversion`, `GripperParams`, `GripperGeometry`, `ErrorCode` | Template paths, unit conversions, motor limits, geometry and alarm codes. |
-| `litegrip.can` | Raw SocketCAN transport and the DM protocol codec, for multi-motor setups. |
+| `litegrip.can` | Raw transports (`CanTransport`, `SlcanTransport`) and the DM protocol codec, for multi-motor setups. |
 
 `clamp_to_travel`, `limit_target`, `press_target`, `work_limit_target`, `force_approach_terms` and
 `closing_travel_excursion_rad` are module-level functions — import them from `litegrip`. They take
@@ -671,7 +767,10 @@ the config as their first argument rather than being called on the gripper.
 | Symptom | What it means |
 | --- | --- |
 | `CommandError` naming a calibration | No calibration loaded for this channel. Call `load_calibration()`. |
-| `ConnectError`, or no status frame ever | `can0` is down, or the bitrate is not 1 Mbit/s. See step 2. |
+| `ConnectError`, or no status frame ever | On SocketCAN, `can0` is down or the bitrate is not 1 Mbit/s (see step 2). On serial, the wrong port, or `can0` owns the bus — see the serial rows below. |
+| `ConnectError` on a serial channel with BEL (bus busy) | Another entry owns the bus: on Linux run `sudo ip link set can0 down`; also wait ~2 s if the board is still booting or saving parameters (`0x25`), and close/reopen to send `C`. On Windows check the gripper CDC port (interface 3 / `MI_03`) and wait ~2 s before retrying. |
+| `ConnectError`: serial port unavailable / cannot open | Wrong port (the arm CDC is interface 1 / `MI_01`; the gripper CDC is interface 3 / `MI_03`), or no permission on `/dev/ttyACM*` (add the user to `dialout`). |
+| `ImportError` mentioning pyserial | The channel is a serial one but the optional extra is not installed. Run `pip install "litegrip-python[serial]"`. |
 | `HardwareError` from `enable()` | The motor never reported `err == 1`. Check power, then `clear_fault()`. |
 | `close()` returns `ok=False` | The jaw parked further than `stop_tol` from the limit. The gap comes from `zero()` probing harder than `close()` presses, so raising `stop_lead_mm` barely moves it — check that the calibration describes the real travel, and raise `stop_tol` if the unit is genuinely parked on the stop. |
 | `travel_guard` is set | The runaway watch tripped: the jaw walked past the closed-side stop while a force was held — an empty `grasp()` does this when the stop is not where the calibration says. Check the calibration describes the real travel, and that nothing has removed the stop. The jaws are now outside the calibrated travel: `disable()`, push them back clear of the stop by hand, then `enable()`, before commanding anything else. |
@@ -717,8 +816,15 @@ Every script below is runnable from the repository root and prints what it measu
 | `examples/trajectory.py` | Hand-teach a motion, save it, play it back. |
 
 The test suite is hardware-free: it drives the engine through a kinematic fake CAN in
-`tests/fake_can.py`, so it runs anywhere without a gripper or a CAN interface.
+`tests/fake_can.py` and the slcan transport through a fake `pyserial`, so it needs no gripper,
+serial port or CAN interface. It contains both stdlib `unittest` cases and `pytest` cases.
+Install `pytest` first — even `unittest` discovery imports the pytest-style test modules. A few
+pre-existing tests use POSIX-only facilities (e.g. `os.pipe` + `select`); the Windows CI job
+runs the Windows-relevant modules (`test_slcan_transport`, `test_backend_selection`,
+`test_calibration`, `test_iface_mtu`):
 
 ```bash
-python3 -m unittest discover -s tests -t tests -v
+python3 -m pip install pytest
+python3 -m pytest -q                                # all tests
+python3 -m unittest discover -s tests -t tests -v   # unittest subset
 ```

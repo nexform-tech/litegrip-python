@@ -6,7 +6,6 @@ detection.  Provides send/receive with optional timeout.
 
 from __future__ import annotations
 
-import fcntl
 import logging
 import select
 import socket
@@ -15,6 +14,16 @@ import time
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import Optional
+
+from ..exceptions import ConnectError
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - exercised on Windows
+    # SocketCAN is Linux-only and fcntl does not exist on Windows.  Importing
+    # litegrip must still work there: the serial (slcan) backend needs none of
+    # this module's SocketCAN helpers.
+    fcntl = None
 
 log = logging.getLogger("litegrip.can.transport")
 
@@ -48,6 +57,8 @@ _IFREQ_SIZE = 40
 
 def _iface_mtu(sock: socket.socket, iface: str) -> Optional[int]:
     """Read interface MTU (16=classic CAN, 72=CAN FD). Returns None on failure."""
+    if fcntl is None:
+        return None
     try:
         ifr = struct.pack("16sH", iface.encode("utf-8")[:15], 0)
         # Hand over a whole struct ifreq: the kernel writes all of it back, and
@@ -58,6 +69,26 @@ def _iface_mtu(sock: socket.socket, iface: str) -> Optional[int]:
         res = fcntl.ioctl(sock.fileno(), _SIOCGIFMTU, ifr)
         return struct.unpack("16sH", res[:18])[1]
     except OSError:
+        return None
+
+
+
+
+_SIOCGIFFLAGS = 0x8913
+_IFF_UP = 0x1
+
+
+def _iface_is_up(sock: socket.socket, iface: str) -> Optional[bool]:
+    """Return True/False for IFF_UP, or None when it cannot be determined."""
+    if fcntl is None:
+        return None
+    try:
+        ifr = struct.pack("16sH", iface.encode("utf-8")[:15], 0)
+        ifr = ifr.ljust(_IFREQ_SIZE, b"\x00")
+        res = fcntl.ioctl(sock.fileno(), _SIOCGIFFLAGS, ifr)
+        flags = struct.unpack("16sH", res[:18])[1]
+        return bool(flags & _IFF_UP)
+    except (OSError, AttributeError, SystemError, ValueError):
         return None
 
 
@@ -125,49 +156,65 @@ class CanTransport:
         """Open and bind the CAN socket.
 
         Raises:
+            ConnectError: SocketCAN is not available on this platform.
             OSError: if the interface does not exist or is down.
         """
         if self._is_open:
             return
 
+        if not hasattr(socket, "PF_CAN"):
+            raise ConnectError(
+                "SocketCAN (can0) 仅在 Linux 上可用；当前平台请使用夹爪的"
+                "串口通道（例如 COM5 或 /dev/ttyACMx）。")
+
         sock = socket.socket(socket.PF_CAN, socket.SOCK_RAW, CAN_RAW)
-
-        # Check interface MTU.  Some USB-CAN adapters (gs_usb) and Linux
-        # kernel versions require CAN FD socket mode on FD-capable
-        # interfaces — classic CAN sockets may silently drop frames.
-        # Match the old damiao_socketcan behaviour: upgrade CAN→CANFD
-        # when the interface is FD, downgrade CANFD→CAN when not.
-        mtu = _iface_mtu(sock, self._channel)
-        if mtu is not None:
-            if mtu >= CANFD_MTU and self._mode == CanMode.CAN:
-                log.info(
-                    "Interface %s is CAN FD (MTU=%d); switching to CANFD mode.",
-                    self._channel, mtu,
-                )
-                self._mode = CanMode.CANFD
-            elif mtu < CANFD_MTU and self._mode == CanMode.CANFD:
-                log.warning(
-                    "Interface %s MTU is %d (classic CAN) but CanMode.CANFD "
-                    "requested; switching to classic CAN.",
-                    self._channel, mtu,
-                )
-                self._mode = CanMode.CAN
-
-        if self._mode == CanMode.CANFD:
-            try:
-                sock.setsockopt(SOL_CAN_RAW, CAN_RAW_FD_FRAMES, 1)
-            except OSError:
-                log.warning("Failed to enable CAN FD on %s; falling back to classic CAN.", self._channel)
-                self._mode = CanMode.CAN
-
         try:
-            socket.if_nametoindex(self._channel)  # verify interface exists
-        except OSError as e:
-            sock.close()
-            raise OSError(f"CAN interface '{self._channel}' not found: {e}")
+            # Check interface MTU.  Some USB-CAN adapters (gs_usb) and Linux
+            # kernel versions require CAN FD socket mode on FD-capable
+            # interfaces — classic CAN sockets may silently drop frames.
+            # Match the old damiao_socketcan behaviour: upgrade CAN→CANFD
+            # when the interface is FD, downgrade CANFD→CAN when not.
+            mtu = _iface_mtu(sock, self._channel)
+            if mtu is not None:
+                if mtu >= CANFD_MTU and self._mode == CanMode.CAN:
+                    log.info(
+                        "Interface %s is CAN FD (MTU=%d); switching to CANFD mode.",
+                        self._channel, mtu,
+                    )
+                    self._mode = CanMode.CANFD
+                elif mtu < CANFD_MTU and self._mode == CanMode.CANFD:
+                    log.warning(
+                        "Interface %s MTU is %d (classic CAN) but CanMode.CANFD "
+                        "requested; switching to classic CAN.",
+                        self._channel, mtu,
+                    )
+                    self._mode = CanMode.CAN
 
-        sock.bind((self._channel,))
-        sock.setblocking(False)
+            if self._mode == CanMode.CANFD:
+                try:
+                    sock.setsockopt(SOL_CAN_RAW, CAN_RAW_FD_FRAMES, 1)
+                except OSError:
+                    log.warning("Failed to enable CAN FD on %s; falling back to classic CAN.", self._channel)
+                    self._mode = CanMode.CAN
+
+            try:
+                socket.if_nametoindex(self._channel)  # verify interface exists
+            except OSError as e:
+                raise OSError(f"CAN interface '{self._channel}' not found: {e}")
+
+            if _iface_is_up(sock, self._channel) is False:
+                raise OSError(
+                    f"CAN interface '{self._channel}' is down; "
+                    f"run `ip link set {self._channel} up`")
+
+            sock.bind((self._channel,))
+            sock.setblocking(False)
+        except BaseException:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            raise
 
         self._sock = sock
         self._is_open = True

@@ -101,7 +101,7 @@ def build_parser() -> argparse.ArgumentParser:
         description="Grasp once and report whether the held force stays at the "
                     "setpoint or sags over the hold.")
     parser.add_argument("--channel", default="can0",
-                        help="CAN interface (default: can0)")
+                        help="CAN interface or serial slcan port, e.g. can0, /dev/ttyACM1, COM5, slcan:COM5 (default: can0)")
     parser.add_argument("--can-id", type=_hex, default=0x08,
                         help="motor CAN ID (default: 0x08)")
     parser.add_argument("--mst-id", type=_hex, default=None,

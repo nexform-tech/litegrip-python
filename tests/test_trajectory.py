@@ -285,14 +285,14 @@ class PathTest(unittest.TestCase):
     """The name-to-path rule and the file it produces."""
 
     def setUp(self):
-        self._env = os.environ.get("LITEGRIP_TRAJ_DIR")
-        self._home = os.environ.get("HOME")
+        self._saved = {key: os.environ.get(key)
+                       for key in ("LITEGRIP_TRAJ_DIR", "HOME",
+                                   "USERPROFILE", "HOMEDRIVE", "HOMEPATH")}
         self._root = tempfile.mkdtemp(prefix="litegrip-traj-")
         self.addCleanup(self._restore)
 
     def _restore(self):
-        for key, value in (("LITEGRIP_TRAJ_DIR", self._env),
-                           ("HOME", self._home)):
+        for key, value in self._saved.items():
             if value is None:
                 os.environ.pop(key, None)
             else:
@@ -300,8 +300,12 @@ class PathTest(unittest.TestCase):
 
     def test_default_directory_is_next_to_the_calibrations(self):
         os.environ.pop("LITEGRIP_TRAJ_DIR", None)
-        os.environ["HOME"] = "/home/someone"
-        self.assertEqual(trajectory_dir(), "/home/someone/.litegrip/trajectories")
+        os.environ["HOME"] = self._root
+        os.environ["USERPROFILE"] = self._root
+        os.environ["HOMEDRIVE"] = ""
+        os.environ["HOMEPATH"] = ""
+        self.assertEqual(trajectory_dir(),
+                         os.path.join(self._root, ".litegrip", "trajectories"))
 
     def test_env_override_wins(self):
         os.environ["LITEGRIP_TRAJ_DIR"] = "/tmp/trajectories"
@@ -309,8 +313,9 @@ class PathTest(unittest.TestCase):
 
     def test_a_bare_name_lands_in_the_directory_with_an_extension(self):
         os.environ["LITEGRIP_TRAJ_DIR"] = "/tmp/lg"
-        self.assertEqual(resolve_path("pick"), "/tmp/lg/pick.lgt")
-        self.assertEqual(resolve_path("pick.lgt"), "/tmp/lg/pick.lgt")
+        expected = os.path.join("/tmp/lg", "pick.lgt")
+        self.assertEqual(resolve_path("pick"), expected)
+        self.assertEqual(resolve_path("pick.lgt"), expected)
 
     def test_a_path_is_used_as_written(self):
         self.assertEqual(resolve_path("out/pick.lgt"), "out/pick.lgt")

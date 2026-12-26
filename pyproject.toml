@@ -27,6 +27,8 @@ keywords = [
     "gripper",
     "robotics",
     "socketcan",
+    "slcan",
+    "serial",
     "can",
     "damiao",
     "dm4310",
@@ -34,6 +36,7 @@ keywords = [
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
+    "Operating System :: Microsoft :: Windows",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
@@ -45,9 +48,10 @@ classifiers = [
     "Topic :: Scientific/Engineering",
     "Typing :: Typed",
 ]
-# No runtime dependencies: the SDK is Python standard library plus Linux
-# SocketCAN only. Do not add one without a very good reason — the whole point is
-# that this installs on a bare robot controller.
+# No required runtime dependencies: the SDK is Python standard library plus
+# Linux SocketCAN; the optional `serial` extra adds pyserial for slcan ports.
+# Do not add a required dependency without a very good reason — the whole point
+# is that this installs on a bare robot controller.
 dependencies = []
 
 [project.optional-dependencies]
@@ -55,6 +59,10 @@ dependencies = []
 # the base install stays stdlib + SocketCAN; only `litegrip.zenoh_link` and the
 # default `teleop_start` transport need it.
 zenoh = ["eclipse-zenoh>=1.0"]
+# Serial (slcan) transport for `/dev/ttyACM*` / `COM*` channels — Windows and
+# Linux without gs_usb.  Lazily imported, so the base install stays dependency-
+# free and `can0` SocketCAN users never need it.
+serial = ["pyserial>=3.5"]
 
 [project.urls]
 Repository = "https://github.com/nexform-tech/litegrip-python"

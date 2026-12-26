@@ -57,7 +57,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="list the saved trajectories and exit; needs no hardware")
 
     parser.add_argument(
-        "--channel", default="can0", help="CAN interface (default: can0)")
+        "--channel", default="can0", help="CAN interface or serial slcan port, e.g. can0, /dev/ttyACM1, COM5, slcan:COM5 (default: can0)")
     parser.add_argument(
         "--can-id", type=lambda s: int(s, 0), default=0x08,
         help="motor CAN ID (default: 0x08)")

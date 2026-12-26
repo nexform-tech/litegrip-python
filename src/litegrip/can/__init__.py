@@ -1,10 +1,16 @@
-"""LiteGrip CAN subpackage — self-contained DM motor protocol over SocketCAN.
+"""LiteGrip CAN subpackage — self-contained DM motor protocol over CAN.
 
-No dependency on damiao_socketcan or any arm-specific library.
-Uses only Python stdlib + socket (Linux SocketCAN).
+No dependency on damiao_socketcan or any arm-specific library.  SocketCAN uses
+only Python stdlib + socket (Linux); the optional ``SlcanTransport`` speaks the
+slcan protocol over a serial port and lazily imports pyserial only when used.
 """
 
 from .transport import CanTransport, CanMode, CanFrame
+from .slcan import (
+    SlcanTransport,
+    is_serial_channel,
+    resolve_serial_port,
+)
 from .protocol import (
     pack_mit_frame,
     unpack_status_frame,
@@ -22,6 +28,9 @@ from .controller import MotorController
 
 __all__ = [
     "CanTransport",
+    "SlcanTransport",
+    "is_serial_channel",
+    "resolve_serial_port",
     "CanMode",
     "CanFrame",
     "pack_mit_frame",

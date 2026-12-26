@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import logging
 import math
+import threading
 import time
 from typing import Optional
 
 from ..can.transport import CanTransport, CanMode as TransportMode
+from ..can.slcan import SlcanTransport, is_serial_channel
 from ..can.controller import MotorController
 from ..can.motor import MotorState, MotorType
 from ..can.protocol import (
@@ -26,12 +28,34 @@ from ..exceptions import (CommandError, CommError, ConnectError, HardwareError,
 log = logging.getLogger("litegrip.can_bus")
 
 
+def check_channel_mode(channel: str, canfd_mode: Optional[bool]) -> None:
+    """Refuse CAN FD on a serial (slcan) channel with a clear ConnectError."""
+    if canfd_mode and is_serial_channel(channel):
+        raise ConnectError(
+            f"slcan 仅支持经典 CAN（1 Mbps 标准帧）：通道 '{channel}' 是串口通道，"
+            "不支持 canfd_mode=True，请改用 canfd_mode=False。"
+        )
+
+
+def _make_transport(channel: str,
+                    mode: TransportMode) -> CanTransport | SlcanTransport:
+    """Build the transport for *channel*: serial (slcan) or SocketCAN."""
+    if is_serial_channel(channel):
+        check_channel_mode(channel, mode == TransportMode.CANFD)
+        try:
+            return SlcanTransport(channel)
+        except ValueError as e:
+            # A malformed serial channel is a connect failure like any other.
+            raise ConnectError(str(e)) from e
+    return CanTransport(channel, mode)
+
+
 class LiteGripCAN:
     """LiteGrip CAN communication client.
 
-    Manages a single gripper motor (DM4310 by default) over SocketCAN.
-    Entirely self-contained — does NOT import damiao_socketcan or any
-    arm-specific library.
+    Manages a single gripper motor (DM4310 by default) over SocketCAN or a
+    serial (slcan) port.  Entirely self-contained — does NOT import
+    damiao_socketcan or any arm-specific library.
 
     Typical usage::
 
@@ -49,11 +73,14 @@ class LiteGripCAN:
     ):
         self._channel = channel
         self._canfd_mode = canfd_mode
-        self._transport: Optional[CanTransport] = None
+        self._transport: Optional[CanTransport | SlcanTransport] = None
         self._controller: Optional[MotorController] = None
         self._motor: Optional[MotorState] = None
         self._connected = False
         self._initialized = False
+        # Lifecycle transitions are serialized; I/O methods do not take this
+        # lock so a stop/teardown cannot be blocked behind a long action.
+        self._life_lock = threading.RLock()
         # 上一次 MIT 下发为什么没出去 —— 见 last_send_error。
         self._last_send_error: Optional[Exception] = None
 
@@ -62,24 +89,57 @@ class LiteGripCAN:
     # ═══════════════════════════════════════════════════════════════════
 
     def connect(self) -> bool:
-        """Open the CAN transport. Auto-detects CAN/CAN-FD mode."""
-        if self._connected:
+        """Open the transport for this channel.
+
+        SocketCAN interfaces auto-detect CAN/CAN-FD from the interface MTU;
+        serial (slcan) channels use classic CAN only.
+        """
+        with self._life_lock:
+            if self._connected:
+                return True
+
+            check_channel_mode(self._channel, self._canfd_mode)
+
+            # None → let CanTransport auto-detect via interface MTU
+            mode = TransportMode.CANFD if self._canfd_mode else TransportMode.CAN
+
+            transport = None
+            controller = None
+            try:
+                transport = _make_transport(self._channel, mode)
+                try:
+                    transport.open()
+                except OSError as e:
+                    if is_serial_channel(self._channel):
+                        raise ConnectError(f"串口 '{self._channel}' 不可用: {e}")
+                    raise ConnectError(f"CAN 接口 '{self._channel}' 不可用: {e}")
+
+                controller = MotorController(transport)
+                self._transport = transport
+                self._controller = controller
+                self._connected = True
+            except BaseException:
+                # Release the transport on ANY failure (including Ctrl-C), so
+                # the exclusive serial handle / SLCAN owner are not leaked.
+                self._transport = None
+                self._controller = None
+                self._motor = None
+                self._connected = False
+                self._initialized = False
+                if controller is not None:
+                    try:
+                        controller.close()
+                    except BaseException:
+                        pass
+                elif transport is not None:
+                    try:
+                        transport.close()
+                    except BaseException:
+                        pass
+                raise
+            log.info("LiteGripCAN connected on %s (mode=%s)",
+                     self._channel, self._transport.mode.name)
             return True
-
-        # None → let CanTransport auto-detect via interface MTU
-        mode = TransportMode.CANFD if self._canfd_mode else TransportMode.CAN
-
-        try:
-            self._transport = CanTransport(self._channel, mode)
-            self._transport.open()
-        except OSError as e:
-            raise ConnectError(f"CAN 接口 '{self._channel}' 不可用: {e}")
-
-        self._controller = MotorController(self._transport)
-        self._connected = True
-        log.info("LiteGripCAN connected on %s (mode=%s)",
-                 self._channel, self._transport.mode.name)
-        return True
 
     def disconnect(self, disable: bool = True) -> None:
         """Close the CAN transport and release resources.
@@ -88,25 +148,46 @@ class LiteGripCAN:
             disable: Send a disable command first (default).  ``False``
                 leaves the motor enabled after the transport is closed.
         """
-        if not self._connected:
-            return
+        with self._life_lock:
+            if (not self._connected and self._transport is None
+                    and self._controller is None and self._motor is None):
+                return
 
-        if self._initialized and disable:
+            pending: Optional[BaseException] = None
+            # A registered motor may be enabled via enable()/clear_fault() as
+            # well as initialize(), so do not gate this on _initialized.
+            # Sending a disable frame to an already-disabled motor is harmless.
+            if disable and self._motor is not None:
+                try:
+                    ok = self.disable()
+                    if not ok:
+                        log.warning("disconnect: 发送失能帧失败（%s）",
+                                    self._channel)
+                except Exception as exc:
+                    log.warning("disconnect: 发送失能帧失败（%s）: %s",
+                                self._channel, exc)
+                except BaseException as exc:
+                    pending = exc
+
+            controller = self._controller
+            transport = self._transport
+            self._controller = None
+            self._transport = None
+            self._motor = None
+            self._connected = False
+            self._initialized = False
             try:
-                self.disable()
-            except Exception:
-                pass
-
-        if self._controller:
-            self._controller.close()
-        elif self._transport:
-            self._transport.close()
-
-        self._transport = None
-        self._controller = None
-        self._motor = None
-        self._connected = False
-        self._initialized = False
+                if controller is not None:
+                    controller.close()
+                elif transport is not None:
+                    transport.close()
+            except BaseException as exc:
+                if pending is None:
+                    pending = exc
+                elif isinstance(exc, Exception):
+                    log.warning("disconnect: 关闭链路出错: %s", exc)
+            if pending is not None:
+                raise pending
 
     # ═══════════════════════════════════════════════════════════════════
     # Motor registration
@@ -146,8 +227,12 @@ class LiteGripCAN:
     # Initialization / enable / disable
     # ═══════════════════════════════════════════════════════════════════
 
-    def initialize(self) -> bool:
+    def initialize(self, abort_check=None) -> bool:
         """Full initialization: disable → switch to MIT → enable → verify feedback.
+
+        ``abort_check`` is an optional callable polled between steps; when it
+        returns true the initialization stops immediately (and never re-enables)
+        by raising :class:`HardwareError` with the stop reason.
 
         Returns:
             True if the motor reports ``err == 1`` (enabled).  ``err == 0``
@@ -165,16 +250,23 @@ class LiteGripCAN:
         m = self._motor
         last_err = -1
 
+        def check_abort() -> None:
+            if abort_check is not None and abort_check():
+                raise HardwareError("已按停止/释放中止")
+
         for attempt in range(GripperParams.FAULT_CLEAR_RETRIES):
+            check_abort()
             try:
                 # 1. Disable
                 ctrl.disable(m)
                 time.sleep(0.01)
+                check_abort()
 
                 # 2. Switch to MIT mode
                 if not ctrl.switch_control_mode(m, ControlModeCode.MIT):
                     log.warning("switchControlMode verification failed; proceeding anyway")
                 time.sleep(0.05)
+                check_abort()
 
                 # 3. Enable
                 ctrl.enable(m)
@@ -186,6 +278,7 @@ class LiteGripCAN:
                 deadline = time.monotonic() + DefaultParams.INIT_TIMEOUT_S
                 while time.monotonic() < deadline:
                     ctrl.poll(timeout_s=0.01)
+                    check_abort()
                     if m.rx_count > prev_rx:
                         err = m.error
                         if err == 1:
@@ -199,15 +292,31 @@ class LiteGripCAN:
                 else:
                     last_err = -2  # timeout, no feedback
 
+            except HardwareError:
+                # Only abort_check raises HardwareError here; make sure an
+                # enable that slipped through is undone before propagating.
+                try:
+                    ctrl.disable(m)
+                except Exception:
+                    pass
+                raise
             except Exception:
                 last_err = -3
 
+            check_abort()
             # Retry: clear fault before next attempt
             if attempt < GripperParams.FAULT_CLEAR_RETRIES - 1:
                 ctrl.clear_fault(m)
                 time.sleep(0.005)
+                check_abort()
                 ctrl.enable(m)
                 time.sleep(0.01)
+                if abort_check is not None and abort_check():
+                    try:
+                        ctrl.disable(m)
+                    except Exception:
+                        pass
+                    raise HardwareError("已按停止/释放中止")
 
         # All retries exhausted → raise
         if last_err == 0x9:
@@ -227,14 +336,18 @@ class LiteGripCAN:
             raise HardwareError("初始化失败：所有重试耗尽")
 
     def enable(self) -> bool:
-        """Send enable command only (no full init). Prefer initialize()."""
+        """Send enable command only (no full init). Prefer initialize().
+
+        Returns True only when the read-back status frame reports ``err == 1``
+        (actually enabled); ``err == 0`` means the enable did not take.
+        """
         if self._controller is None or self._motor is None:
             return False
         try:
             self._controller.enable(self._motor)
             self._controller.control_mit(self._motor, kp=0, kd=0, q=0)
             self._controller.poll(timeout_s=0.05)
-            return self._motor.error in (0, 1)
+            return self._motor.error == 1
         except Exception:
             return False
 
@@ -301,7 +414,7 @@ class LiteGripCAN:
             for _ in range(20):
                 ctrl.poll(timeout_s=0.01)
                 time.sleep(0.003)
-            if m.error in (0, 1):
+            if m.error == 1:
                 return True
 
             # Strategy 2: Full disable → clear → enable
@@ -316,7 +429,7 @@ class LiteGripCAN:
             for _ in range(20):
                 ctrl.poll(timeout_s=0.01)
                 time.sleep(0.003)
-            if m.error in (0, 1):
+            if m.error == 1:
                 return True
 
         return False

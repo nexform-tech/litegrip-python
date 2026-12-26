@@ -5,8 +5,11 @@
 # workflow runs on pushes to the default branch. Mixing the two means a broken
 # release blocks a pull request, or the reverse.
 #
-# The suite is pure stdlib and never touches CAN, so no hardware or extra
-# dependency is needed. It imports the SDK straight from src/ (see
+# The suite is hardware-free and touches no real CAN interface or serial port,
+# so no hardware or optional runtime dependency is needed. It contains both
+# stdlib `unittest` cases and `pytest` cases (the slcan/serial transport is
+# exercised through a fake `pyserial`); CI runs both runners so a test in either
+# style cannot go uncollected. It imports the SDK straight from src/ (see
 # tests/_sdkpath.py), so both src/ and tests/ must be tracked.
 #
 # The suite runs twice, on the runner's own python3 (3.10) and on 3.14. One
@@ -17,6 +20,17 @@
 # a status check named exactly `test`, and a matrix names its checks
 # `test (3.10)` / `test (3.14)`, which would leave that requirement waiting for a
 # check that never reports, blocking every merge.
+#
+# A separate `windows` job guards the slcan/Windows promise: importing litegrip
+# must not depend on POSIX-only modules (``fcntl``), and the serial transport,
+# backend selection, calibration (through an isolated HOME/USERPROFILE) and
+# iface-MTU helpers must pass on a Windows runner.  The full suite still has
+# unrelated POSIX assumptions (e.g. os.pipe + select in test_transport_send), so
+# this job runs the Windows-relevant modules rather than everything.
+#
+# Windows timing note: the 200 Hz control stream needs Python 3.11+ on Windows
+# (earlier releases quantize ``time.sleep`` to the ~15.6 ms system tick).  The
+# runner uses 3.12.
 name: CI
 
 on:
@@ -58,8 +72,17 @@ jobs:
           python3 -c "import json; json.load(open('.markdownlint.json'))"
           echo "repository standards OK"
 
+      # unittest discovery imports every test module, including the pytest-style
+      # slcan/backend tests, so pytest must be installed before this step even
+      # though unittest only executes the unittest.TestCase subset.
+      - name: Install pytest
+        run: python3 -m pip install --upgrade pytest
+
       - name: Run unit tests
         run: python3 -m unittest discover -s tests -t tests -v
+
+      - name: Run pytest suite
+        run: python3 -m pytest -q
 
       # The release workflow only builds after a merge to the default branch, by
       # which point the tag and the GitHub release already exist — a build that
@@ -79,7 +102,44 @@ jobs:
         with:
           python-version: "3.14"
 
+      - name: Install pytest on 3.14
+        run: |
+          python3 -VV
+          python3 -m pip install --upgrade pytest
+
       - name: Run unit tests on 3.14
         run: |
           python3 -VV
           python3 -m unittest discover -s tests -t tests -v
+
+      - name: Run pytest suite on 3.14
+        run: |
+          python3 -VV
+          python3 -m pytest -q
+
+  windows:
+    name: windows
+    runs-on: windows-latest
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python -m pip install --upgrade pytest "pyserial>=3.5"
+
+      - name: Import the SDK from src
+        run: python -c "import litegrip; print(litegrip.__version__)"
+        env:
+          PYTHONPATH: src
+
+      - name: Run serial, backend-selection, calibration and MTU tests
+        run: |
+          python -m pytest tests/test_slcan_transport.py tests/test_backend_selection.py tests/test_calibration.py tests/test_iface_mtu.py -q
+
+      - name: Run calibration tests with the stdlib unittest runner
+        run: python -m unittest discover -s tests -t tests -p "test_calibration.py" -v

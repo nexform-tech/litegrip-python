@@ -13,10 +13,10 @@
 | | |
 | --- | --- |
 | 电机 | 达妙 DM4310，CAN ID `0x08`，MIT 模式，经典 CAN 1 Mbit/s |
-| 主机 | Linux + SocketCAN —— 这是唯一支持的平台 |
-| Python | 3.10 及以上 |
-| 依赖 | 无，只用标准库 |
-| 可选 | `litegrip-python[zenoh]` —— 点对点遥操链路 |
+| 主机 | Linux + SocketCAN（`can0`），或 USB CDC 串口（slcan）—— 支持 Linux 与 Windows 10/11（macOS 不在验证范围内） |
+| Python | 3.10 及以上；Windows 上 200 Hz 控制流建议用 3.11+（3.10 会把短 sleep 量化到 ~15.6 ms 系统节拍） |
+| 依赖 | SocketCAN 路径无依赖，只用标准库；串口路径需要 `serial` 可选依赖（`pyserial`） |
+| 可选 | `litegrip-python[serial]` —— `/dev/ttyACM*` / `COM*` 通道的串口（slcan）transport；`litegrip-python[zenoh]` —— 点对点遥操链路 |
 
 ## 1. 安装
 
@@ -29,7 +29,7 @@ pip install litegrip-python
 ```bash
 git clone https://github.com/nexform-tech/litegrip-python.git
 cd litegrip-python
-python3 -m pip install .
+python3 -m pip install ".[serial]"
 ```
 
 也可以完全不安装，直接把 `PYTHONPATH` 指向源码树：
@@ -38,9 +38,19 @@ python3 -m pip install .
 PYTHONPATH=/path/to/litegrip-python/src python3 your_script.py
 ```
 
+（`PYTHONPATH` 方式用串口通道时需自行 `pip install "pyserial>=3.5"`。）
+
+基础安装没有运行时依赖，覆盖 Linux SocketCAN（`can0`）。串口（slcan）通道如 `/dev/ttyACM1`
+或 `COM5` 需要可选的 `serial` 依赖（`pyserial>=3.5`）：
+
+```bash
+pip install "litegrip-python[serial]"
+```
+
 ## 2. 拉起 CAN 接口
 
-夹爪是一个 CAN 设备。调用 SDK 之前，先把接口以 1 Mbit/s 拉起来，**每次重启后都要重新做**：
+在 Linux SocketCAN（`can0`）上，夹爪通过 CAN 接口访问。调用 SDK 之前，先把接口以 1 Mbit/s
+拉起来，**每次重启后都要重新做**：
 
 ```bash
 sudo ip link set can0 type can bitrate 1000000
@@ -49,6 +59,59 @@ sudo ip link set can0 up
 
 两条命令都需要 root。如果 `can0` 根本不存在，那是 CAN 适配器的驱动还没加载。做产品时，
 把这两条命令放进开机启动的 init 脚本，别让应用程序自己去起接口。
+
+### 串口（slcan）—— Linux 与 Windows
+
+串口通道（`/dev/ttyACM1`、`COM5`、`slcan:/dev/ttyACM1`）不需要拉起步骤。打开时先发 `x\r`：`x` 让上次崩溃
+会话残留的“完整但缺 CR”帧无法通过固件行校验（裸 CR 会把它执行掉）并清行；再用 `V` 等待有效的 `Vhhss`
+版本回包，随后发 `C`（中止残留传输并清空固件 TX ring）、`S8`（1 Mbit/s）和 `O`；关闭时发 `C` 释放总线。
+若首个 `V` 因旧 TX ring 满或 `0x25` 参数保存停顿 ~1.9 s 而丢失，握手会用 `C` 清 ring 后再发一次 `V` 恢复；
+`O` 在固件启动/保存参数期间会重试约 2.5 s。握手失败也会尽力补发 `C`。`x\r` 会被固件回 BEL 并使 `srx`
+每次打开 +1，这是有意的重同步，不是故障。这个口是标准 USB CDC ACM，免驱 —— Linux 用 `cdc_acm`，
+Windows 10/11 用 `usbser.sys` —— 不需要 gs_usb、libusb、Zadig，也不需要内核 slcan 模块。夹爪 CDC 接口需要
+固件 **≥ 1.17.0**；更旧固件没有 interface 3（`MI_03`），Linux 上继续用 `can0`。Linux 上当前用户要有
+设备节点权限（`dialout` 组）。
+
+**用夹爪口，不要用机械臂口。** 同一块板子会暴露两个 CDC 串口：
+
+| 端口 | USB 接口 | Windows 硬件 ID | 用途 |
+| --- | --- | --- | --- |
+| 机械臂 | interface 1 | `...&MI_01` | 机械臂工具 —— 不是夹爪 |
+| 夹爪 | interface 3 | `...&MI_03` | `LiteGrip` 的串口通道 |
+
+Linux 的 `/dev/ttyACM*` 序号取决于枚举顺序；请按 USB 接口号识别端口（tty 的 sysfs 设备条目里的
+`bInterfaceNumber`：`1` 是机械臂，`3` 是夹爪），不要看 `ttyACM` 序号。Windows 上两个口都显示为
+"USB Serial Device"；在设备管理器里查看该端口的硬件 ID，选 `MI_03` 那个。
+
+**只支持经典 CAN，固定 1 Mbit/s。** 串口通道传的是经典 CAN 标准帧（11 位 ID，DLC ≤ 8），速率
+1 Mbit/s。串口不支持 CAN FD：`canfd_mode=True` 会在打开任何端口之前抛 `ConnectError`。扩展帧
+（29 位）和远程帧也会被拒绝。Linux 的 `can0` 路径不变：还是同一套 SocketCAN transport，基础
+安装仍然不需要任何第三方包。
+
+**同一时刻只有一个总线入口。** gs_usb（`can0`）和串口是进入同一条 CAN 总线的两个入口，固件只
+把所有权给其中一个：
+
+- `can0` 已 up 时，串口的 `O` 会被拒（BEL）；`open()` 在固件启动或保存参数期间会重试约 2.5 s，
+  之后抛 `ConnectError` 并列出可能原因（can0 被占用、固件仍在启动、或正在执行 0x25 保存）——
+  Linux 上先检查 `sudo ip link set can0 down` 再重试。NetworkManager 或开机脚本可能在你不知情时把
+  `can0` 拉起来。
+- 串口通道打开期间，`sudo ip link set can0 up` 会失败。
+- 进程没关闭（没发 `C`）就退出时，串口会一直占着总线，直到下一次串口打开（握手会先发 `x\r`，
+  再发 `C` 清 ring）或重新插拔。
+- 串口占用总线期间，机械臂会以 `ERR{0x25,0x06}` 拒绝参数保存（单 bank Flash 擦写会停顿 CPU 约
+  1.9 s）；先关闭夹爪串口 / 发 `C` 释放，再保存。
+
+**`python-can` 走 slcan。** 如果在同一个口上用 `python-can`，必须传固定波特率 —— 固件只接受
+`S8`（1 Mbit/s），其它速率一律回 BEL 拒绝：
+
+```python
+import can
+
+bus = can.Bus(interface="slcan", channel="COM5", bitrate=1000000)  # 或 "/dev/ttyACM1"
+```
+
+`python-can` 不检查 `O` 的回包，所以 `can0` 已经占着总线时，端口可能看着打开了却收不到任何帧。
+`litegrip-python` 会检查回包并报告冲突。
 
 ## 3. 快速上手
 
@@ -64,6 +127,10 @@ with LiteGrip("can0") as gripper:            # 进入时 connect()，退出时 d
     result = gripper.grasp(force_n=20.0, hold_s=3.0)
     print(result.ok, result.stalled, result.cycles)
 ```
+
+串口通道直接把夹爪口当 channel 传进去 —— Linux 上是 `LiteGrip("/dev/ttyACM1")`，Windows 上是
+`LiteGrip("COM5")`；`LiteGrip("slcan:/dev/ttyACM1")` 是同一个口加了显式前缀。其余流程完全一样：
+串口通道上不带参数的 `load_calibration()` 同样读随包发布的出厂标定。
 
 往下看之前，先知道两件事：
 
@@ -85,8 +152,11 @@ LiteGrip(channel="can0", can_id=0x08, mst_id=None, canfd_mode=None,
          disable_on_disconnect=True, mount=None)
 ```
 
-- `channel` —— CAN 接口名。每台 LiteGrip 都共用 CAN ID `0x08`，所以一台机器上装两台时，
-  接口名是唯一能区分它们的键。
+- `channel` —— CAN 接口名（`"can0"`、`"vcan0"`），或串口（slcan）端口：带 `slcan:` 前缀
+  （`"slcan:/dev/ttyACM1"`）、`/dev/...` 设备路径（`"/dev/ttyACM1"`）、Windows COM 口
+  （`"COM5"`、`"\\.\COM10"`）。其余字符串走 SocketCAN。串口通道只支持经典 CAN ——
+  `canfd_mode=True` 会抛 `ConnectError`。每台 LiteGrip 都共用 CAN ID `0x08`，所以一台机器上
+  装两台时，通道名是唯一能区分它们的键。
 - `mount` —— **已弃用**，保留只为兼容旧调用。出厂的夹爪只有一种装法，出厂标定已经描述了它；不要传这个参数，用不带参数的 `load_calibration()`。
 - `mst_id` —— 主站 ID；`None` 自动探测。
 - `config` / `motion_config` —— 构造时就整份替换这两个 dataclass，而不是构造完再改字段。
@@ -154,7 +224,7 @@ print(state.position_mm, state.force_n, state.timestamp)
 | `enable(retries=None)` → `EnableResult` | 使能，然后回读状态帧，直到它报 `err == 1`。`retries=None` 用 `MotionConfig.enable_retries`（3）。 |
 | `disable()` → `bool` | 力矩归零，可以用手掰动爪子。 |
 | `clear_fault()` → `bool` | 清除锁存的电机故障。 |
-| `stop()` → `None` | 发一帧零力矩。 |
+| `stop()` → `bool` | 发一帧零力矩；只有帧真的发出才返回 `True`（原因记在 `last_send_error`）。 |
 
 ### 运动
 
@@ -226,7 +296,7 @@ print(state.position_mm, state.force_n, state.timestamp)
 
 ### 标定
 
-SDK 里随包发布的出厂标定就是标准值，不带参数的加载只读它：
+SDK 里随包发布的出厂标定就是标准值，`can0` 与串口通道上不带参数的加载只读它（`can1` 没有隐式来源，见下文）：
 
 ```python
 from litegrip import LiteGrip
@@ -238,15 +308,15 @@ with LiteGrip("can0") as gripper:
 
 | 调用 | 读什么、写什么 |
 | --- | --- |
-| `load_calibration()` → `bool` | 随包发布的出厂标定；设了 `LITEGRIP_CALIB` 时再加上它（环境变量优先）。 |
-| `load_calibration(path="/abs/file.json")` → `bool` | 读那个文件。只有当它给不出可用标定时才回落到出厂文件，通道对不上会告警。 |
-| `load_calibration(template="normal")` / `load_template(name)` → `bool` | **已弃用**，保留只为兼容旧调用；新代码用不带参数的 `load_calibration()` 或 `path=`。 |
+| `load_calibration()` → `bool` | `can0` 与串口通道上读随包发布的出厂标定；若 `LITEGRIP_CALIB` 是非空路径，则读这份显式文件（通道不一致只告警），且不会被悄悄替换成出厂文件。环境变量文件不可读/格式错误时告警点名它并返回 `False`。空白值当作未设置。`can1` 没有环境变量文件时没有隐式来源，返回 `False`。 |
+| `load_calibration(path="/abs/file.json")` → `bool` | 读那份显式文件（通道不一致只告警）。文件缺失/不可读时告警，并仅在出厂文件适用于本通道（`can0` / 串口，绝不用于 `can1`）时回落到出厂文件；文件格式错误抛 `CommandError`。加载是原子的。 |
+| `load_calibration(template="normal")` / `load_template(name)` → `bool` | **已弃用**，保留只为兼容旧调用；新代码用不带参数的 `load_calibration()` 或 `path=`。严格模式：模板不可读/格式错误抛 `CommandError`。 |
 | `list_templates()` → `List[str]` | **已弃用**，保留只为兼容；仍返回 `['normal', 'reverse']`。 |
-| `default_calib_path(channel="can0")` → `str` | 存标定的落点：`~/.litegrip/<channel>_calibration.json`，设了 `$LITEGRIP_CALIB` 时是它。 |
+| `default_calib_path(channel="can0")` → `str` | 存标定的落点：`~/.litegrip/<channel>_calibration.json`，`$LITEGRIP_CALIB` 非空时是它。通道名会先规范化再做文件名安全化：`/dev/ttyACM1`、`slcan:/dev/ttyACM1` → `_dev_ttyACM1`；`COM5`、`com5`、`\\.\COM5`、`slcan:COM5` → `COM5`；去掉末尾的点；超长键截断并加哈希。 |
 | `save_calibration(path=None)` → `str` | 把当前配置写到这个路径。 |
 | `zero()` → `CalibrationData` | 探两端机械限位，推出比例，存盘。 |
-| `calibrate_guided(kp=20.0, kd=2.0, step_rad=0.05, ...)` → `CalibrationData` | 引导式两步探测，每到一端停下来等你确认。 |
-| `calibrate_manual(duration=30.0, settle_time=2.0, sample_interval=0.01)` → `CalibrationData` | 手把手教：先卸力，你用手把爪子推完整个行程，它取两端的极值。 |
+| `calibrate_guided(kp=20.0, kd=2.0, step_rad=0.05, ...)` → `CalibrationData` | 引导式两步探测，每到一端停下来等你确认（只更新内存，不存盘）。 |
+| `calibrate_manual(duration=30.0, settle_time=2.0, sample_interval=0.01)` → `CalibrationData` | 手把手教：先卸力，你用手把爪子推完整个行程，它取两端的极值（只更新内存，不存盘）。 |
 | `write_zero()` → `WriteZeroResult` | 把**当前**编码器角度就地声明成电机零点。会写电机的 flash，**无法撤销**。 |
 
 由此推出几条：
@@ -261,13 +331,21 @@ with LiteGrip("can0") as gripper:
 - `zero()` 会把爪子驱到两端真实限位上，所以别把手和工件留在行程里；如果装法会让爪子往下坠，
   托住它。指爪不是 85 mm 时改 `GripperConfig.max_stroke_mm`（`85.0`，出厂硬件）：这是唯一一项
   没有写进任何标定文件的单机尺寸，而且只在你重新探测时才有意义。
-- 出厂文件声明的是 `channel: can0`，所以 `can1` 上的机器没有隐式来源，它会直接失败 ——
-  `load_calibration()` 返回 `False` —— 而不是悄悄沿用 `can0` 的标定。按下一节的做法把它自己
-  那份 `zero()` 点名回来。
+- **串口通道名会漂移。** `default_calib_path()` 把串口通道规范化成一个平铺在 `~/.litegrip` 下的
+  文件名：`/dev/ttyACM1` 与 `slcan:/dev/ttyACM1` 都是 `_dev_ttyACM1_calibration.json`，`COM5`、
+  `com5`、`\\.\COM5`、`slcan:COM5` 都是 `COM5_calibration.json`。Linux 的 `ttyACM` 序号和
+  Windows 的 `COM` 号跟着枚举顺序走，重插板子后可能变化，默认路径也跟着变。标定要跟住这台实体
+  夹爪时，传 `path=` 或设 `LITEGRIP_CALIB`。
+- 出厂文件声明的是 `channel: can0`。`can0` 与串口通道（`/dev/ttyACM1`、`COM5`）连着的都是同一块
+  板上的出厂夹爪，所以不带参数的加载同样把出厂标定用于它们。其它通道 —— 比如 `can1` —— 没有
+  隐式来源，会直接失败：`load_calibration()` 返回 `False`，而不是悄悄沿用 `can0` 的标定。按下一节
+  的做法用 `path=` 或 `LITEGRIP_CALIB` 点名它自己那份标定。
 
 ### 使用自己标定出来的文件
 
-`zero()`、`calibrate_guided()`、`calibrate_manual()` 量出的标定会写到 `~/.litegrip/<channel>_calibration.json`。不带参数的 `load_calibration()` **不会读它**；下次要用，必须显式点名。
+`zero()` 会把结果写到 `~/.litegrip/<channel>_calibration.json`；`calibrate_guided()` 与
+`calibrate_manual()` 只更新内存里的配置（要存盘请调用 `save_calibration()`）。不带参数的
+`load_calibration()` **不会读那份本机文件**；下次要用，必须显式点名。
 
 最直接的方式，是把 `save_calibration()` 的落点再传回 `load_calibration()`：
 
@@ -289,14 +367,23 @@ export LITEGRIP_CALIB="$HOME/.litegrip/can0_calibration.json"
 ```
 
 ```python
-gripper.load_calibration()   # 先读 LITEGRIP_CALIB，读不到才回落到出厂文件
+gripper.load_calibration()   # 设了非空 LITEGRIP_CALIB 就读它，否则读出厂文件
 ```
 
-加载时有三条规则：
+加载规则：
 
 - **`path=` 能读任意路径的 JSON。** 它不是只认 `<channel>_calibration.json`；那个名字只是 `save_calibration()` 的默认落点。不带参数的加载不读这个目录，也不猜文件名，所以不要把标定文件改名后指望它被自动接上。
-- **`LITEGRIP_CALIB` 里的 `channel` 必须与本实例一致。** 不一致时，不带参数的加载会跳过它并回落到出厂文件；`can1` 上的机器因此不会静默套用 `can0` 的标定。`path=` 不做这个跳过，只在通道不一致时告警。
-- **`path=` 读不到时会回落到出厂标定，而且仍可能返回 `True`。** 不要只看返回值：日志里的 `Calibration loaded from <路径>` 写明实际读了哪份，或者核对下面的数值。
+- **通道身份会先规范化再比较。** 比较时忽略大小写不敏感的 `slcan:` 前缀、首尾空白、Windows
+  `\\.\COM` 设备前缀、COM 大小写和末尾的点，所以 `COM5` == `com5` == `\\.\COM5` ==
+  `slcan:COM5`，`/dev/ttyACM1` == `slcan:/dev/ttyACM1`。不一致只告警：`path=` 和
+  `LITEGRIP_CALIB` 都是用户显式点名的文件，仍会加载。
+- **`LITEGRIP_CALIB` 是显式文件，不是回落触发器。** 若它被设成非空路径，而该文件缺失、不可读、
+  JSON 非法或 schema 不符合，会告警点名它并让 `load_calibration()` 返回 `False` —— **不会**
+  悄悄回落到出厂标定。纯空白值当作未设置。
+- **`path=` 的加载是原子的，也不会把 `can0` 的出厂文件借给别的通道。** 文件格式错误（必需几何
+  缺失/非数值/非有限，或可选字段非法）抛 `CommandError`，现有配置保持不变。文件缺失/不可读会
+  告警，并且只在出厂文件适用于本通道（`can0` 或串口）时才回落到它；在 `can1` 上返回 `False`。
+  不要只看返回值：日志里的 `Calibration loaded from <路径>` 写明实际读了哪份，或者核对下面的数值。
 
 加载后核对一遍，再让夹爪运动：
 
@@ -547,8 +634,8 @@ python3 examples/trajectory.py --play pick --repeat 3
 | 异常 | 什么时候抛 |
 | --- | --- |
 | `LiteGripError` | 基类。有错误码时，`str()` 会把它附成 `[0xXXXX]`。 |
-| `ConnectError` | CAN 接口不可用，或电机始终不回复。 |
-| `CommError` | 会话中途 CAN 读写失败。 |
+| `ConnectError` | CAN 接口或串口不可用，串口握手被拒（BEL）或超时，或电机始终不回复。 |
+| `CommError` | 会话中途传输写失败、串口读失败（例如设备拔出），或电机链路不可用（未连接 / 注册失败 / 控制流一帧都没发出去）。 |
 | `CANTimeoutError` | 超时内没有回复。 |
 | `CommandError` | 指令被拒：参数不对、配置未标定、模板不认识，或者值是 NaN / ±inf。 |
 | `HardwareError` | 电机报了故障码 —— 比如 `enable()` 始终没读到 `err == 1`。 |
@@ -577,7 +664,7 @@ logger 挂个 handler 就能看到，注意即使不挂 handler，告警也会�
 | `force_approach_terms(kp, kd, speed_rad_s, frame_interval, budget_nm, lead_ceiling_rad)` | 带力的接近段能花掉的速度、阻尼和前导量。 |
 | `closing_travel_excursion_rad(config, q)` | 一个位置越过闭合侧限位多少。 |
 | `CALIB_TEMPLATES`、`UnitConversion`、`GripperParams`、`GripperGeometry`、`ErrorCode` | 模板路径、单位换算、电机限值、几何与告警码。 |
-| `litegrip.can` | 裸 SocketCAN 传输与 DM 协议编解码，多电机场合用。 |
+| `litegrip.can` | 裸传输（`CanTransport`、`SlcanTransport`）与 DM 协议编解码，多电机场合用。 |
 
 `clamp_to_travel`、`limit_target`、`press_target`、`work_limit_target`、`force_approach_terms`
 和 `closing_travel_excursion_rad` 是模块级函数 —— 从 `litegrip` 导入。它们把配置作为第一个
@@ -588,7 +675,10 @@ logger 挂个 handler 就能看到，注意即使不挂 handler，告警也会�
 | 现象 | 说明 |
 | --- | --- |
 | `CommandError` 里提到标定 | 这个通道还没加载标定。调 `load_calibration()`。 |
-| `ConnectError`，或者始终没有状态帧 | `can0` 没起来，或者波特率不是 1 Mbit/s。见第 2 节。 |
+| `ConnectError`，或者始终没有状态帧 | SocketCAN 上：`can0` 没起来，或者波特率不是 1 Mbit/s（见第 2 节）。串口上：端口选错，或者 `can0` 占着总线 —— 见下面的串口行。 |
+| 串口通道抛 `ConnectError` 且接收 BEL（总线忙） | 另一个入口占着总线：Linux 先 `sudo ip link set can0 down`；若板子刚启动或正在执行 `0x25` 参数保存，等待约 2 s 后重试（并关闭/重开以发送 `C`）。Windows 上确认选的是夹爪 CDC 口（interface 3 / `MI_03`），等待约 2 s 再试。 |
+| `ConnectError`：串口不可用 / 打不开 | 端口选错（臂 CDC 是 interface 1 / `MI_01`，夹爪 CDC 是 interface 3 / `MI_03`）；或者没有 `/dev/ttyACM*` 权限（把用户加进 `dialout` 组）。 |
+| `ImportError` 提到 pyserial | 通道是串口，但没装可选依赖。运行 `pip install "litegrip-python[serial]"`。 |
 | `enable()` 抛 `HardwareError` | 电机始终没报 `err == 1`。先查供电，再 `clear_fault()`。 |
 | `close()` 返回 `ok=False` | 爪子停的位置离限位超过了 `stop_tol`。这个缺口来自 `zero()` 探测时压得比 `close()` 更狠，所以调 `stop_lead_mm` 基本看不出变化 —— 先核对标定描述的是不是真实行程，如果这台确实停在限位上，再调大 `stop_tol`。 |
 | `travel_guard` 置位 | 失控监视触发了：保力期间爪子走到了闭合侧限位之外 —— 限位不在标定位置上时，空载 `grasp()` 就是这么顶出去的。核对标定描述的是不是真实行程，以及限位还在不在。此时爪子停在标定行程之外：先 `disable()`，用手把它挪回限位内侧，再 `enable()`，然后才能下发别的指令。 |
@@ -627,9 +717,15 @@ logger 挂个 handler 就能看到，注意即使不挂 handler，告警也会�
 | `examples/teleop.py` | 主从链路里的其中一端。 |
 | `examples/trajectory.py` | 手把手教一个动作，存起来，再放一遍。 |
 
-测试套件不依赖硬件：它让引擎跑在 `tests/fake_can.py` 里的运动学假 CAN 上，所以在任何没有
-夹爪、没有 CAN 接口的地方都能跑。
+测试套件不依赖硬件：它让引擎跑在 `tests/fake_can.py` 里的运动学假 CAN 上，slcan 串口
+transport 则跑在假的 `pyserial` 上，所以不需要夹爪、串口或 CAN 接口。测试同时包含标准库
+`unittest` 用例和 `pytest` 用例。请先装 `pytest` —— 即使只跑 `unittest` discovery，导入阶段
+也会 import 这些 pytest 风格的测试模块。少量既有测试依赖 POSIX 特性（如 `os.pipe` + `select`）；
+Windows CI 运行与 Windows 相关的模块（`test_slcan_transport`、`test_backend_selection`、
+`test_calibration`、`test_iface_mtu`）：
 
 ```bash
-python3 -m unittest discover -s tests -t tests -v
+python3 -m pip install pytest
+python3 -m pytest -q                                # 全部测试
+python3 -m unittest discover -s tests -t tests -v   # unittest 子集
 ```

@@ -1,9 +1,11 @@
 """LiteGrip SDK — self-contained gripper library for the LiteGrip adaptive
 two-finger hand.
 
-Built on the Damiao motor MIT protocol over SocketCAN.  Zero dependencies
-outside Python's standard library + Linux SocketCAN — no damiao_socketcan
-or robot-arm libraries required.
+Built on the Damiao motor MIT protocol over classic CAN: SocketCAN on Linux
+(`can0`) or the slcan ASCII protocol over a USB CDC serial port on Linux and
+Windows 10/11 (optional ``pyserial``).  Zero required dependencies — the
+base install uses only Python's standard library — and no damiao_socketcan or
+robot-arm libraries.
 
 Quick start::
 
@@ -18,8 +20,9 @@ Quick start::
 
 Subpackages
 -----------
-- ``litegrip.can`` — Raw SocketCAN transport + DM motor protocol codec.
-  Use directly if you need fine-grained control or multi-motor setups.
+- ``litegrip.can`` — SocketCAN and slcan serial transports + DM motor
+  protocol codec.  Use directly if you need fine-grained control or
+  multi-motor setups.
 """
 
 # Version reported when no ``litegrip-python`` distribution is installed in reach at all —

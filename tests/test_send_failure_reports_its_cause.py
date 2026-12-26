@@ -203,5 +203,60 @@ class TestTheEngineRaisesTheTypeTheErrorTableNames(unittest.TestCase):
         self.assertNotIn("未连接或未使能", message)
 
 
+
+
+class TestStopAndDisableReportFailure(unittest.TestCase):
+    """急停 / 失能不能静默报成功。"""
+
+    def test_stop_returns_true_when_zero_torque_frame_was_sent(self):
+        g, fake = make_gripper()
+        fake.frames.clear()
+
+        self.assertIs(g.stop(), True)
+        self.assertEqual(len(fake.frames), 1)
+        self.assertEqual((fake.frames[0].q, fake.frames[0].kp,
+                          fake.frames[0].kd), (0.0, 0.0, 0.0))
+
+    def test_stop_returns_false_when_send_fails(self):
+        g, fake = make_gripper()
+        fake.send_error = OSError(5, "Input/output error")
+        fake.frames.clear()
+
+        self.assertIs(g.stop(), False)
+        self.assertEqual(fake.frames, [])
+        self.assertIs(g.last_send_error, fake.send_error)
+
+    def test_stop_returns_false_when_not_enabled_or_not_connected(self):
+        g, fake = make_gripper()
+        g._enabled = False
+        self.assertIs(g.stop(), False)
+        self.assertEqual(fake.frames, [])
+
+        g._enabled = True
+        g._can = None
+        self.assertIs(g.stop(), False)
+
+    def test_disable_false_is_propagated(self):
+        g, fake = make_gripper()
+        fake.disable = lambda: False
+
+        self.assertIs(g.disable(), False)
+        self.assertFalse(g.is_enabled)
+
+
+class TestClearFaultDoesNotClaimEnabled(unittest.TestCase):
+
+    def test_clear_fault_does_not_set_enabled_on_unconfirmed_readback(self):
+        g, fake = make_gripper()
+        g._enabled = False
+        # Fake return value True but the status read-back still says err == 0.
+        def clear_without_enable():
+            fake.motor.err = 0
+            return True
+        fake.clear_fault = clear_without_enable
+        self.assertFalse(g.clear_fault())
+        self.assertFalse(g.is_enabled)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -109,5 +109,65 @@ class TestSendContract(unittest.TestCase):
         self.assertIn("not sent", "\n".join(caught.output))
 
 
+
+
+class TestSocketCanPlatformAndBindFailure(unittest.TestCase):
+
+    def test_missing_pf_can_gives_actionable_connect_error(self):
+        import types
+        from unittest import mock
+        from litegrip.can import transport
+        from litegrip.exceptions import ConnectError
+
+        fake_socket_mod = types.SimpleNamespace()
+        with mock.patch.object(transport, "socket", fake_socket_mod):
+            t = CanTransport("can0")
+            with self.assertRaises(ConnectError) as ctx:
+                t.open()
+        message = str(ctx.exception)
+        self.assertIn("Linux", message)
+        self.assertIn("串口", message)
+        self.assertFalse(t.is_open)
+
+    def test_bind_failure_closes_the_socket(self):
+        import types
+        from unittest import mock
+        from litegrip.can import transport
+
+        created = []
+
+        class FakeSock:
+            def __init__(self):
+                self.closed = False
+                created.append(self)
+
+            def close(self):
+                self.closed = True
+
+            def setsockopt(self, *args):
+                pass
+
+            def bind(self, addr):
+                raise OSError(19, "No such device")
+
+            def setblocking(self, flag):
+                pass
+
+        fake_socket_mod = types.SimpleNamespace(
+            PF_CAN=29, SOCK_RAW=3,
+            socket=lambda *a: FakeSock(),
+            if_nametoindex=lambda name: 1,
+        )
+        with mock.patch.object(transport, "socket", fake_socket_mod), \
+                mock.patch.object(transport, "_iface_mtu",
+                                  lambda sock, iface: None):
+            t = CanTransport("can0")
+            with self.assertRaises(OSError):
+                t.open()
+        self.assertEqual(len(created), 1)
+        self.assertTrue(created[0].closed)
+        self.assertFalse(t.is_open)
+
+
 if __name__ == "__main__":
     unittest.main()
